@@ -221,6 +221,7 @@ describe('executeApiMeasure', () => {
     it('should apply config before sweep when provided', async () => {
       mockClient.setMeasureLevel.mockResolvedValue(true);
       mockClient.setMeasureNotes.mockResolvedValue(true);
+      mockClient.setSweepConfig.mockResolvedValue(true);
       mockClient.executeMeasureCommand.mockResolvedValue({
         success: true,
         status: 200
@@ -230,15 +231,24 @@ describe('executeApiMeasure', () => {
         action: 'sweep',
         config: {
           level_db: -12,
-          notes: 'Pre-config sweep'
+          notes: 'Pre-config sweep',
+          start_freq_hz: 30, end_freq_hz: 18000, sweep_length: '256k'
         }
       });
 
       expect(mockClient.setMeasureLevel).toHaveBeenCalledWith(-12, 'dBFS');
+      expect(mockClient.setSweepConfig).toHaveBeenCalledWith({ startFrequency: 30, endFrequency: 18000, length: '256k' });
       expect(mockClient.setMeasureNotes).toHaveBeenCalledWith('Pre-config sweep');
       expect(mockClient.executeMeasureCommand).toHaveBeenCalledWith('Measure');
       expect(result.status).toBe('success');
       expect(result.data?.success).toBe(true);
+    });
+
+    it('does not trigger a sweep when the requested settings are rejected', async () => {
+      mockClient.setSweepConfig.mockResolvedValueOnce(false);
+      const result = await executeApiMeasure({ action: 'sweep', config: { start_freq_hz: 30 } });
+      expect(result.data?.success).toBe(false);
+      expect(mockClient.executeMeasureCommand).not.toHaveBeenCalled();
     });
 
     it('should return success with async message on 202 status', async () => {

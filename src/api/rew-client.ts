@@ -211,8 +211,6 @@ export class REWApiClient {
       }
 
       const response = await fetch(url, options);
-      clearTimeout(timeoutId);
-
       let data;
       const contentType = response.headers.get('content-type');
       if (contentType?.includes('application/json')) {
@@ -226,9 +224,7 @@ export class REWApiClient {
         data
       };
     } catch (error) {
-      clearTimeout(timeoutId);
-      
-      if (error instanceof Error && error.name === 'AbortError') {
+      if (controller.signal.aborted) {
         return {
           status: 408,
           error: 'Request timeout'
@@ -239,6 +235,8 @@ export class REWApiClient {
         status: 0,
         error: error instanceof Error ? error.message : 'Unknown error'
       };
+    } finally {
+      clearTimeout(timeoutId);
     }
   }
 
@@ -504,10 +502,14 @@ export class REWApiClient {
    * List all measurements in REW
    * Per REW docs: "use UUIDs as indices shift when measurements are added/removed"
    */
-  async listMeasurements(): Promise<MeasurementInfo[]> {
+  async listMeasurements(options?: { requireVerifiedIds?: boolean }): Promise<MeasurementInfo[]> {
     const response = await this.request('GET', '/measurements');
 
     if (response.status !== 200 || response.data === null || typeof response.data !== 'object') {
+      if (options?.requireVerifiedIds) {
+        if (response.status !== 200) this.handleResponseError(response, 'Measurement list');
+        throw new REWApiError('Measurement list response is not a list or index map', 'INVALID_RESPONSE', 200);
+      }
       return [];
     }
 
@@ -518,15 +520,24 @@ export class REWApiClient {
       ? response.data.map((m, i) => [String(i + 1), m]) // legacy array form
       : Object.entries(response.data as Record<string, unknown>);
 
+    const seen = new Set<string>();
     return entries.map(([key, m]) => {
       const rec = (m ?? {}) as Record<string, unknown>;
       const parsed = MeasurementInfoSchema.safeParse(m);
       const data: Record<string, unknown> = parsed.success ? parsed.data : rec;
+      const id = data.uuid ?? data.id;
+      const name = data.name ?? data.title;
+      if (options?.requireVerifiedIds) {
+        if (typeof id !== 'string' || !id.trim() || seen.has(id)) {
+          throw new REWApiError('Measurement list contains missing or duplicate IDs', 'INVALID_RESPONSE', 200);
+        }
+        seen.add(id);
+      }
       const keyIndex = Number.parseInt(key, 10);
       return {
-        uuid: String(data.uuid ?? data.id ?? `measurement_${key}`),
+        uuid: typeof id === 'string' ? id : `measurement_${key}`,
         // REW uses `title`; assumed/legacy shapes use `name`.
-        name: String(data.name ?? data.title ?? `Measurement ${key}`),
+        name: typeof name === 'string' ? name : `Measurement ${key}`,
         index: typeof data.index === 'number' ? data.index : (Number.isNaN(keyIndex) ? 0 : keyIndex),
         type: typeof data.type === 'string' ? data.type : 'unknown',
         has_ir: typeof data.has_ir === 'boolean' ? data.has_ir : (data.hasImpulse !== false),

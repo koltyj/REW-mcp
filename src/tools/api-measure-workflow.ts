@@ -21,8 +21,12 @@ export const ApiMeasureWorkflowInputSchema = z.object({
     'calibrate_level', // Auto-calibrate to target SPL
     'measure',         // Execute a measurement
     'measure_sequence', // Execute multiple measurements
+    'read_manual_measurement', // Verify one new measurement without playing audio
     'get_status'       // Get current workflow status
   ]).describe('Workflow action to perform'),
+
+  baseline_measurement_ids: z.array(z.string().min(1)).optional()
+    .describe('Pass the exact baseline_measurement_ids from a manual sweep fallback; an empty array is valid'),
 
   // Setup options
   setup: z.object({
@@ -46,17 +50,18 @@ export const ApiMeasureWorkflowInputSchema = z.object({
       .describe('Sweep start frequency'),
     end_freq_hz: z.number().max(48000).default(20000)
       .describe('Sweep end frequency'),
-    target_spl_db: z.number().min(60).max(100).optional()
+    target_spl_db: z.number().min(60).max(80).optional()
       .describe('Target SPL for auto-calibration (e.g., 75 dB)'),
-    output_channel: z.enum(['left', 'right', 'both']).default('left')
-      .describe('Output channel for measurement')
+    output_channel: z.enum(['left', 'right', 'both']).optional()
+      .describe('Output channel for manual fallback only. For automatic sweeps, select and verify routing in REW.')
   }).optional(),
 
   // Sequence options (for measure_sequence)
   sequence: z.object({
     measurements: z.array(z.object({
       name: z.string(),
-      output_channel: z.enum(['left', 'right', 'both']).optional(),
+      output_channel: z.enum(['left', 'right', 'both']).optional()
+        .describe('Output channel for manual fallback only. Automatic sweeps use the output selected in REW.'),
       notes: z.string().optional()
     })).optional()
       .describe('List of measurements to perform'),
@@ -104,12 +109,13 @@ export interface ApiMeasureWorkflowResult {
     input_level_db?: number;
     output_level_dbfs?: number;
     estimated_spl_db?: number;
-    clipping: boolean;
+    clipping?: boolean;
     too_low: boolean;
     recommendation?: string;
   };
   measurements?: MeasurementResult[];
   warnings?: string[];
+  baseline_measurement_ids?: string[];
 }
 
 /**
@@ -150,6 +156,20 @@ export async function executeApiMeasureWorkflow(
 
       case 'measure': {
         return await executeMeasurement(client, validated.measurement);
+      }
+
+      case 'read_manual_measurement': {
+        if (!validated.baseline_measurement_ids) {
+          return { status: 'error', error_type: 'validation_error',
+            message: 'Pass baseline_measurement_ids from the original manual sweep fallback.' };
+        }
+        const found = await findNewMeasurement(client, validated.baseline_measurement_ids);
+        return { status: 'success', data: {
+          action: validated.action,
+          success: found.success,
+          message: found.error ?? 'Verified one new measurement in REW.',
+          measurements: [found]
+        } };
       }
 
       case 'measure_sequence': {
@@ -411,58 +431,124 @@ async function calibrateLevel(
   client: REWClientLike,
   options?: ApiMeasureWorkflowInput['measurement']
 ): Promise<ToolResponse<ApiMeasureWorkflowResult>> {
-  const targetSPL = options?.target_spl_db || 75;
-
-  // Start with pink noise
-  await client.setGeneratorSignal('pinknoise');
-  
-  // Start at -20 dBFS and adjust
-  let currentLevel = -20;
-  await client.setGeneratorLevel(currentLevel, 'dBFS');
-  await client.executeGeneratorCommand('Start');
-
-  // Wait a moment for levels to stabilize
-  await new Promise(resolve => setTimeout(resolve, 1000));
-
-  // Try to read SPL meter
-  const splLevels = await client.getSPLMeterLevels(1);
-
-  let recommendation: string;
-
-  if (splLevels && splLevels.spl !== undefined) {
-    const currentSPL = splLevels.spl;
-    const adjustment = targetSPL - currentSPL;
-    const newLevel = Math.max(-60, Math.min(0, currentLevel + adjustment));
-    
-    await client.setGeneratorLevel(newLevel, 'dBFS');
-    
-    recommendation = `Adjusted from ${currentLevel} to ${newLevel} dBFS. ` +
-      `Current SPL: ${currentSPL.toFixed(1)} dB, Target: ${targetSPL} dB`;
-    
-    currentLevel = newLevel;
-  } else {
-    recommendation = `SPL meter not running. Start it with rew_api_spl_meter first, ` +
-      `then manually adjust level to achieve ${targetSPL} dB SPL.`;
+  const targetSPL = options?.target_spl_db ?? 75;
+  const minLevel = -60;
+  const maxLevel = -20;
+  const tolerance = 2;
+  let currentLevel: number | undefined;
+  let measured: number | undefined;
+  let recommendation: string | undefined;
+  let verified = false;
+  async function setVerifiedLevel(level: number): Promise<void> {
+    currentLevel = undefined;
+    if (!await client.setGeneratorLevel(level, 'dBFS')) {
+      throw new Error('REW did not acknowledge the generator level change');
+    }
+    const actual = await client.getGeneratorLevel();
+    if (actual?.unit !== 'dBFS' || typeof actual.value !== 'number' ||
+        !Number.isFinite(actual.value) || Math.abs(actual.value - level) > 0.1 || actual.value > maxLevel) {
+      throw new Error('REW did not report the requested generator level; check its level and units before retrying');
+    }
+    currentLevel = actual.value;
   }
 
-  // Stop generator
-  await client.executeGeneratorCommand('Stop');
+  // A successful Start/Play response is not required for playback to have
+  // happened: REW can accept the command just before the connection times out.
+  try {
+    if (!await client.executeGeneratorCommand('Stop')) {
+      throw new Error('REW did not acknowledge the initial Stop');
+    }
+    if (!await client.setGeneratorSignal('pinknoise')) {
+      throw new Error('REW did not acknowledge the pink noise setting');
+    }
+    await setVerifiedLevel(-30);
+    if (!await client.executeGeneratorCommand('Play')) {
+      throw new Error('REW did not acknowledge Play');
+    }
+    for (let i = 0; i < 6; i++) {
+      await new Promise(resolve => setTimeout(resolve, 1000));
+      measured = undefined;
+      const spl = (await client.getSPLMeterLevels(1))?.spl;
+      if (typeof spl !== 'number' || !Number.isFinite(spl) || spl < 20) {
+        recommendation = 'No usable SPL reading from meter 1. Start and check the calibrated meter in REW before retrying.';
+        break;
+      }
+      measured = spl;
+      const adjustment = targetSPL - spl;
+      if (Math.abs(adjustment) <= tolerance) {
+        verified = true;
+        break;
+      }
+      if (spl > 85) {
+        recommendation = 'SPL exceeded 85 dB. Reduce the physical output gain before retrying.';
+        break;
+      }
+      if (i === 5 || currentLevel === undefined) break;
+      const next = Math.max(minLevel, Math.min(maxLevel, currentLevel + Math.min(3, adjustment)));
+      if (next === currentLevel) break;
+      measured = undefined; // The previous reading cannot verify the new setting.
+      await setVerifiedLevel(next);
+    }
+  } catch (error) {
+    recommendation = error instanceof Error ? error.message : 'Could not verify calibration';
+  } finally {
+    let stopped = false;
+    try {
+      stopped = await client.executeGeneratorCommand('Stop');
+    } catch {
+      // The stop outcome is unknown if communication itself fails.
+    }
+    if (!stopped) {
+      recommendation = 'REW did not acknowledge Stop. Stop the generator in REW or mute your output now.' +
+        (recommendation ? ` Calibration issue: ${recommendation}.` : '');
+      verified = false;
+    }
+  }
 
   return {
     status: 'success',
     data: {
       action: 'calibrate_level',
-      success: true,
-      message: `Level calibration for ${targetSPL} dB SPL target`,
+      success: verified,
+      message: verified && measured !== undefined
+        ? `Verified ${measured.toFixed(1)} dB SPL at ${currentLevel} dBFS (target ${targetSPL} dB SPL)`
+        : `Calibration did not verify the ${targetSPL} dB SPL target`,
       levels: {
         output_level_dbfs: currentLevel,
-        estimated_spl_db: targetSPL,
-        clipping: false,
-        too_low: false,
-        recommendation
+        estimated_spl_db: measured,
+        too_low: measured !== undefined && measured < targetSPL - tolerance,
+        recommendation: recommendation ?? (verified ? undefined : 'Target not reached within the calibration limits. Check monitoring gain and meter setup.')
       }
     }
   };
+}
+
+function measurementIdentity(value: unknown): { uuid: string; name?: string } | undefined {
+  if (typeof value !== 'object' || value === null || !('uuid' in value) ||
+      typeof value.uuid !== 'string' || !value.uuid.trim()) return undefined;
+  const title = 'title' in value ? value.title : undefined;
+  const name = 'name' in value ? value.name : undefined;
+  return { uuid: value.uuid, name: typeof title === 'string' ? title : typeof name === 'string' ? name : undefined };
+}
+
+async function measurementIdentities(client: REWClientLike): Promise<Array<{ uuid: string; name?: string }>> {
+  const entries = await client.listMeasurements({ requireVerifiedIds: true });
+  const identities = entries.map(measurementIdentity);
+  if (identities.some(item => !item)) {
+    throw new REWApiError('Measurement list does not contain usable UUIDs', 'INVALID_RESPONSE', 200);
+  }
+  return identities.filter(item => item !== undefined);
+}
+
+async function findNewMeasurement(client: REWClientLike, baseline: string[]): Promise<MeasurementResult> {
+  const prior = new Set(baseline);
+  const candidates = (await measurementIdentities(client)).filter(m => !prior.has(m.uuid));
+  if (candidates.length !== 1) {
+    return { success: false, error: candidates.length === 0
+      ? 'Could not verify new measurement was created'
+      : 'Multiple new measurements appeared. List measurements and explicitly select the correct UUID.' };
+  }
+  return { success: true, ...candidates[0] };
 }
 
 /**
@@ -472,9 +558,7 @@ async function executeMeasurement(
   client: REWClientLike,
   options?: ApiMeasureWorkflowInput['measurement']
 ): Promise<ToolResponse<ApiMeasureWorkflowResult>> {
-  // Get current measurement count to detect new measurement
-  const beforeMeasurements = await client.listMeasurements();
-  const beforeCount = beforeMeasurements?.length || 0;
+  const baseline = (await measurementIdentities(client)).map(m => m.uuid);
 
   // Configure measurement
   if (options?.level_dbfs !== undefined) {
@@ -513,8 +597,10 @@ async function executeMeasurement(
         message: manualMeasureGuidance({
           level_dbfs: options?.level_dbfs,
           start_freq_hz: options?.start_freq_hz,
-          end_freq_hz: options?.end_freq_hz
-        }),
+          end_freq_hz: options?.end_freq_hz,
+          output_channel: options?.output_channel
+        }, 'read_manual_measurement'),
+        baseline_measurement_ids: baseline,
         measurements: [{
           success: false,
           error: 'PRO_LICENSE_REQUIRED'
@@ -539,41 +625,18 @@ async function executeMeasurement(
     };
   }
 
-  // Get the new measurement
-  const afterMeasurements = await client.listMeasurements();
-  const afterCount = afterMeasurements?.length || 0;
-
-  if (afterCount > beforeCount) {
-    // Find the new measurement (last one added)
-    const newMeasurement = afterMeasurements[afterCount - 1] as { uuid?: string; title?: string; name?: string };
-
-    return {
-      status: 'success',
-      data: {
-        action: 'measure',
-        success: true,
-        message: `Measurement completed in ${duration}ms`,
-        measurements: [{
-          success: true,
-          uuid: newMeasurement?.uuid,
-          name: newMeasurement?.title || newMeasurement?.name || options?.name,
-          duration_ms: duration
-        }]
-      }
-    };
-  }
-
+  const found = await findNewMeasurement(client, baseline);
   return {
     status: 'success',
     data: {
       action: 'measure',
-      success: true,
-      message: `Measurement command accepted (${duration}ms)`,
-      measurements: [{
-        success: true,
-        duration_ms: duration
-      }],
-      warnings: ['Could not verify new measurement was created']
+      success: found.success,
+      message: found.success ? `Measurement completed in ${duration}ms` : `Measurement command accepted (${duration}ms), but readback was not verified`,
+      measurements: [{ ...found, name: found.name ?? options?.name, duration_ms: duration }],
+      warnings: [
+        ...(found.error ? [found.error] : []),
+        ...(options?.output_channel ? ['The sweep used the output selected in REW; output_channel is a manual-fallback hint only.'] : [])
+      ]
     }
   };
 }
@@ -587,13 +650,17 @@ async function executeMeasurementSequence(
   sequenceOptions?: ApiMeasureWorkflowInput['sequence']
 ): Promise<ToolResponse<ApiMeasureWorkflowResult>> {
   const measurements = sequenceOptions?.measurements || [
-    { name: 'Left Speaker', output_channel: 'left' as const },
-    { name: 'Right Speaker', output_channel: 'right' as const }
+    { name: 'Sweep 1' },
+    { name: 'Sweep 2' }
   ];
 
-  const delay = sequenceOptions?.delay_between_ms || 2000;
+  const delay = sequenceOptions?.delay_between_ms ?? 2000;
   const results: MeasurementResult[] = [];
   const warnings: string[] = [];
+  if (measurementOptions?.output_channel || measurements.some(m => m.output_channel)) {
+    warnings.push('Automatic sweeps use the output selected in REW; output_channel is a manual-fallback hint only.');
+  }
+  let manualBaseline: string[] | undefined;
 
   // Ensure blocking mode
   await client.setBlockingMode(true);
@@ -601,9 +668,7 @@ async function executeMeasurementSequence(
   for (let i = 0; i < measurements.length; i++) {
     const meas = measurements[i];
 
-    // Get count before
-    const beforeMeasurements = await client.listMeasurements();
-    const beforeCount = beforeMeasurements?.length || 0;
+    const baseline = (await measurementIdentities(client)).map(m => m.uuid);
 
     // Apply measurement level if specified
     if (measurementOptions?.level_dbfs !== undefined) {
@@ -621,7 +686,13 @@ async function executeMeasurementSequence(
 
     if (!result.success) {
       if (result.proLicenseRequired) {
-        warnings.push('REW Pro license required for API-triggered measurements; measure this position manually in REW and continue');
+        manualBaseline = baseline;
+        warnings.unshift(`For ${meas.name}, measure this position manually. ` + manualMeasureGuidance({
+          level_dbfs: measurementOptions?.level_dbfs,
+          start_freq_hz: measurementOptions?.start_freq_hz,
+          end_freq_hz: measurementOptions?.end_freq_hz,
+          output_channel: meas.output_channel ?? measurementOptions?.output_channel
+        }, 'read_manual_measurement'));
         results.push({
           success: false,
           name: meas.name,
@@ -639,18 +710,12 @@ async function executeMeasurementSequence(
       continue;
     }
 
-    // Get the new measurement UUID
-    const afterMeasurements = await client.listMeasurements();
-    const afterCount = afterMeasurements?.length || 0;
-
-    const newMeas = afterCount > beforeCount ? (afterMeasurements[afterCount - 1] as { uuid?: string }) : null;
-
-    results.push({
-      success: true,
-      uuid: newMeas?.uuid,
-      name: meas.name,
-      duration_ms: duration
-    });
+    const found = await findNewMeasurement(client, baseline);
+    results.push({ ...found, name: meas.name, duration_ms: duration });
+    if (!found.success) {
+      warnings.push(`${meas.name}: ${found.error}. Verify in REW before retrying or continuing the sequence.`);
+      break;
+    }
 
     // Delay between measurements (except after last)
     if (i < measurements.length - 1) {
@@ -667,6 +732,7 @@ async function executeMeasurementSequence(
       success: successful === measurements.length,
       message: `Completed ${successful}/${measurements.length} measurements`,
       measurements: results,
+      baseline_measurement_ids: manualBaseline,
       warnings: warnings.length > 0 ? warnings : undefined
     }
   };

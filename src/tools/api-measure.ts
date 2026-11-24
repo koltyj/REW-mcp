@@ -152,13 +152,21 @@ export async function executeApiMeasure(input: ApiMeasureInput): Promise<ToolRes
       }
 
       case 'sweep': {
-        // Apply any config first
-        if (validated.config) {
-          if (validated.config.level_db !== undefined) {
-            await client.setMeasureLevel(validated.config.level_db, 'dBFS');
-          }
-          if (validated.config.notes !== undefined) {
-            await client.setMeasureNotes(validated.config.notes);
+        const config = validated.config;
+        if (config) {
+          const sweepConfig: MeasSweepConfiguration = {};
+          if (config.start_freq_hz !== undefined) sweepConfig.startFrequency = config.start_freq_hz;
+          if (config.end_freq_hz !== undefined) sweepConfig.endFrequency = config.end_freq_hz;
+          if (config.sweep_length !== undefined) sweepConfig.length = config.sweep_length;
+          const configured =
+            (config.level_db === undefined || await client.setMeasureLevel(config.level_db, 'dBFS')) &&
+            (Object.keys(sweepConfig).length === 0 || await client.setSweepConfig(sweepConfig)) &&
+            (config.notes === undefined || await client.setMeasureNotes(config.notes));
+          if (!configured) {
+            return { status: 'success', data: {
+              action: 'sweep', success: false,
+              message: 'REW did not acknowledge the requested sweep settings. No sweep was started.'
+            } };
           }
         }
 
@@ -167,7 +175,7 @@ export async function executeApiMeasure(input: ApiMeasureInput): Promise<ToolRes
 
         if (!result.success) {
           if (result.proLicenseRequired) {
-            const currentSweep = await client.getSweepConfig();
+            const currentSweep = await client.getSweepConfig().catch(() => undefined);
             return {
               status: 'success',
               data: {

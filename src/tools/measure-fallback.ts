@@ -17,6 +17,7 @@ export interface ManualMeasureSettings {
   end_freq_hz?: number;
   /** Sweep length (REW string, e.g. "256k"). */
   sweep_length?: string;
+  output_channel?: string;
 }
 
 /**
@@ -24,13 +25,14 @@ export interface ManualMeasureSettings {
  * The message is deliberately step-by-step so the assistant can relay it and
  * then resume once the user confirms the measurement exists.
  */
-export function manualMeasureGuidance(settings?: ManualMeasureSettings): string {
+export function manualMeasureGuidance(settings?: ManualMeasureSettings, readbackAction?: 'read_manual_measurement'): string {
   const parts: string[] = [];
   if (settings?.level_dbfs !== undefined) parts.push(`level ${settings.level_dbfs} dBFS`);
   if (settings?.start_freq_hz !== undefined && settings?.end_freq_hz !== undefined) {
     parts.push(`sweep ${settings.start_freq_hz} Hz to ${settings.end_freq_hz} Hz`);
   }
   if (settings?.sweep_length !== undefined) parts.push(`length ${settings.sweep_length}`);
+  if (settings?.output_channel) parts.push(`output ${settings.output_channel}`);
   const settingsText = parts.length > 0 ? ` Use these settings: ${parts.join(', ')}.` : '';
 
   return (
@@ -38,6 +40,8 @@ export function manualMeasureGuidance(settings?: ManualMeasureSettings): string 
     'Please take the measurement manually in REW: open the Measure dialog, ' +
     'configure it as advised, and start the sweep.' +
     settingsText +
-    ' When the measurement has finished and appears in REW, tell the assistant to continue and it will pick up the new measurement.'
+    (readbackAction
+      ? ' Run exactly one sweep. After it appears in REW, continue by calling rew_api_measure_workflow with action read_manual_measurement and the baseline_measurement_ids returned here. Do not start a second sweep to verify the first.'
+      : ' When the measurement appears in REW, continue with rew_api_list_measurements and explicitly select the new UUID.')
   );
 }

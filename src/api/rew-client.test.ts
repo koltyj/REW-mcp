@@ -215,6 +215,22 @@ describe('REWApiClient', () => {
       expect(Array.isArray(measurements)).toBe(true);
     });
 
+    it('does not interpret a failed baseline read as an empty session', async () => {
+      server.use(http.get('http://127.0.0.1:4735/measurements', () =>
+        HttpResponse.json({ message: 'busy' }, { status: 500 })));
+      await expect(new REWApiClient().listMeasurements({ requireVerifiedIds: true }))
+        .rejects.toMatchObject({ httpStatus: 500 });
+    });
+
+    it('rejects missing or duplicate IDs when building a verified baseline', async () => {
+      const client = new REWApiClient();
+      for (const payload of [{ '1': { title: 'Missing ID' } }, [{ uuid: 'a' }, { uuid: 'a' }]]) {
+        server.use(http.get('http://127.0.0.1:4735/measurements', () => HttpResponse.json(payload)));
+        await expect(client.listMeasurements({ requireVerifiedIds: true }))
+          .rejects.toMatchObject({ code: 'INVALID_RESPONSE' });
+      }
+    });
+
     it('should return empty array on network error (graceful degradation)', async () => {
       server.use(
         http.get('http://127.0.0.1:4735/measurements', () => {

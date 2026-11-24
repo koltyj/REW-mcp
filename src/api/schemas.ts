@@ -252,7 +252,7 @@ export interface REWClientLike {
   getBlockingMode(): Promise<boolean>;
   setBlockingMode(enabled: boolean): Promise<boolean>;
   getMeasurementCount?(): Promise<number>;
-  listMeasurements(): Promise<unknown[]>;
+  listMeasurements(options?: { requireVerifiedIds?: boolean }): Promise<unknown[]>;
   getMeasureLevel(): Promise<MeasureValue>;
   setMeasureLevel(level: number, unit?: string): Promise<boolean>;
   getSweepConfig(): Promise<MeasSweepConfiguration>;
@@ -262,6 +262,7 @@ export interface REWClientLike {
   executeMeasureCommand(command: string, parameters?: string[]): Promise<MeasureCommandResult>;
   setGeneratorSignal(signal: string): Promise<boolean>;
   setGeneratorLevel(level: number, unit?: string): Promise<boolean>;
+  getGeneratorLevel(): Promise<{ value?: number; unit?: string }>;
   executeGeneratorCommand(command: string): Promise<boolean>;
   getSPLMeterLevels(meterId: number): Promise<SPLValues>;
   getInputLevelCommands(): Promise<string[]>;
