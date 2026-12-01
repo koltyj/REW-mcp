@@ -9,6 +9,7 @@ import { z } from 'zod';
 import { getActiveApiClient } from './api-connect.js';
 import { REWApiError } from '../api/rew-api-error.js';
 import type { ToolResponse } from '../types/index.js';
+import type { EQDefaults } from '../api/schemas.js';
 
 // Input schema
 export const ApiEQInputSchema = z.object({
@@ -19,7 +20,11 @@ export const ApiEQInputSchema = z.object({
   ]).describe('EQ management action to perform'),
 
   defaults: z.unknown().optional()
-    .describe('EQ defaults configuration (for set_defaults)'),
+    .describe('EQ defaults configuration (for set_defaults). Composite object; provide only the keys to change: ' +
+      '{ equaliser: {manufacturer, model}, targetSettings: {shape, bassManagementSlopedBPerOctave, bassManagementCutoffHz, ' +
+      'lowFreqSlopedBPerOctave, lowFreqCutoffHz, lowPassCrossoverType, highPassCrossoverType, lowPassCutoffHz, highPassCutoffHz}, ' +
+      'targetLevel: number (dB SPL), roomCurveSettings: {addRoomCurve, lowFreqRiseStartHz, lowFreqRiseEndHz, ' +
+      'lowFreqRiseSlopedBPerOctave, highFreqFallStartHz, highFreqFallSlopedBPerOctave} }'),
 
   house_curve: z.unknown().optional()
     .describe('House curve configuration (for set_house_curve)')
@@ -35,6 +40,10 @@ export interface ApiEQResult {
   manufacturers?: string[];
   defaults?: unknown;
   house_curve?: unknown;
+  /** set_defaults: sections REW applied. */
+  updated?: string[];
+  /** set_defaults: sections REW rejected. Sections in `updated` are still in effect. */
+  failed?: string[];
 }
 
 /**
@@ -91,7 +100,7 @@ export async function executeApiEQ(input: ApiEQInput): Promise<ToolResponse<ApiE
           data: {
             action: 'get_defaults',
             success: true,
-            message: 'EQ defaults retrieved',
+            message: 'EQ defaults retrieved (equaliser, target settings, target level, room curve settings)',
             defaults
           }
         };
@@ -107,14 +116,28 @@ export async function executeApiEQ(input: ApiEQInput): Promise<ToolResponse<ApiE
           };
         }
 
-        const success = await client.setEQDefaults(validated.defaults);
+        const { success, updated, failed } = await client.setEQDefaults(validated.defaults as EQDefaults);
+
+        let message: string;
+        if (success) {
+          message = `EQ defaults updated: ${updated.join(', ')}`;
+        } else if (failed.length === 0) {
+          message = 'Nothing to update (provide at least one of: equaliser, targetSettings, targetLevel, roomCurveSettings)';
+        } else if (updated.length === 0) {
+          message = `REW rejected the update to: ${failed.join(', ')}. No EQ defaults were changed.`;
+        } else {
+          message = `EQ defaults only partly updated. REW applied ${updated.join(', ')} but rejected ${failed.join(', ')}; ` +
+            'the applied sections are already in effect. Use action: get_defaults to see the current state.';
+        }
 
         return {
           status: 'success',
           data: {
             action: 'set_defaults',
             success,
-            message: success ? 'EQ defaults updated' : 'Failed to update EQ defaults'
+            message,
+            updated,
+            failed
           }
         };
       }

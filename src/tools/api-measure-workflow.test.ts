@@ -37,6 +37,7 @@ describe('executeApiMeasureWorkflow', () => {
     getInputCalibration: vi.fn(),
     setGeneratorSignal: vi.fn(),
     setGeneratorLevel: vi.fn(),
+    getGeneratorLevel: vi.fn(),
     executeGeneratorCommand: vi.fn(),
     executeMeasureCommand: vi.fn(),
     setMeasureNotes: vi.fn(),
@@ -457,7 +458,7 @@ describe('executeApiMeasureWorkflow', () => {
         action: 'check_levels'
       });
 
-      expect(mockClient.setGeneratorSignal).toHaveBeenCalledWith('Pink noise');
+      expect(mockClient.setGeneratorSignal).toHaveBeenCalledWith('pinknoise');
       expect(mockClient.setGeneratorLevel).toHaveBeenCalledWith(-12, 'dBFS');
       expect(mockClient.executeMeasureCommand).toHaveBeenCalledWith('Check levels');
       expect(mockClient.executeGeneratorCommand).toHaveBeenCalledWith('Stop');
@@ -552,151 +553,86 @@ describe('executeApiMeasureWorkflow', () => {
   describe('calibrate_level action', () => {
     beforeEach(() => {
       mockGetActiveApiClient.mockReturnValue(mockClient as any);
+      mockClient.setGeneratorSignal.mockReset().mockResolvedValue(true);
+      mockClient.setGeneratorLevel.mockReset().mockResolvedValue(true);
+      mockClient.getGeneratorLevel.mockReset().mockImplementation(async () => ({
+        value: mockClient.setGeneratorLevel.mock.lastCall?.[0],
+        unit: 'dBFS'
+      }));
+      mockClient.executeGeneratorCommand.mockReset().mockResolvedValue(true);
+      mockClient.getSPLMeterLevels.mockReset();
     });
 
-    it('should start at -20 dBFS and read SPL meter', async () => {
-      mockClient.setGeneratorSignal.mockResolvedValue(true);
-      mockClient.setGeneratorLevel.mockResolvedValue(true);
-      mockClient.executeGeneratorCommand.mockResolvedValue(true);
-      mockClient.getSPLMeterLevels.mockResolvedValue({ spl: 70, leq: 69, sel: 71 });
+    async function calibrate() {
+      const result = executeApiMeasureWorkflow({ action: 'calibrate_level' });
+      await vi.runAllTimersAsync();
+      return result;
+    }
 
-      const promise = executeApiMeasureWorkflow({
-        action: 'calibrate_level',
-        measurement: {
-          target_spl_db: 75
-        }
-      });
-
-      // Advance timer for stabilization
-      await vi.advanceTimersByTimeAsync(1000);
-
-      const result = await promise;
-
-      expect(mockClient.setGeneratorSignal).toHaveBeenCalledWith('Pink noise');
-      expect(mockClient.setGeneratorLevel).toHaveBeenCalledWith(-20, 'dBFS');
-      expect(mockClient.executeGeneratorCommand).toHaveBeenCalledWith('Start');
-      expect(mockClient.getSPLMeterLevels).toHaveBeenCalledWith(1);
+    it('plays at a bounded level and verifies the final meter reading before stopping', async () => {
+      mockClient.getSPLMeterLevels.mockResolvedValueOnce({ spl: 70 }).mockResolvedValueOnce({ spl: 74 });
+      const result = await calibrate();
+      expect(mockClient.setGeneratorSignal).toHaveBeenCalledWith('pinknoise');
+      expect(mockClient.setGeneratorLevel.mock.calls).toEqual([[-30, 'dBFS'], [-27, 'dBFS']]);
+      expect(mockClient.executeGeneratorCommand.mock.calls).toEqual([['Stop'], ['Play'], ['Stop']]);
+      expect(result.data?.success).toBe(true);
+      expect(result.data?.levels?.estimated_spl_db).toBe(74);
     });
 
-    it('should calculate adjustment to reach target SPL', async () => {
-      mockClient.setGeneratorSignal.mockResolvedValue(true);
-      mockClient.setGeneratorLevel.mockResolvedValue(true);
-      mockClient.executeGeneratorCommand.mockResolvedValue(true);
-      mockClient.getSPLMeterLevels.mockResolvedValue({ spl: 70, leq: 69, sel: 71 });
-
-      const promise = executeApiMeasureWorkflow({
-        action: 'calibrate_level',
-        measurement: {
-          target_spl_db: 75
-        }
-      });
-
-      await vi.advanceTimersByTimeAsync(1000);
-
-      const result = await promise;
-
-      // Adjustment: 75 - 70 = 5 dB, new level = -20 + 5 = -15
-      expect(mockClient.setGeneratorLevel).toHaveBeenCalledWith(-15, 'dBFS');
-      expect(result.data?.levels?.recommendation).toContain('Adjusted from -20 to -15');
-      expect(result.data?.levels?.recommendation).toContain('Current SPL: 70.0 dB');
-      expect(result.data?.levels?.recommendation).toContain('Target: 75 dB');
+    it('does not exceed the upward steps or the ceiling when the reading stays low', async () => {
+      mockClient.getSPLMeterLevels.mockResolvedValue({ spl: 40 });
+      const result = await calibrate();
+      expect(mockClient.setGeneratorLevel.mock.calls).toEqual([-30, -27, -24, -21, -20].map(n => [n, 'dBFS']));
+      expect(result.data?.success).toBe(false);
+      expect(result.data?.levels?.estimated_spl_db).toBe(40);
     });
 
-    it('should clamp adjustment to -60 dBFS minimum', async () => {
-      mockClient.setGeneratorSignal.mockResolvedValue(true);
-      mockClient.setGeneratorLevel.mockResolvedValue(true);
-      mockClient.executeGeneratorCommand.mockResolvedValue(true);
-      mockClient.getSPLMeterLevels.mockResolvedValue({ spl: 95, leq: 94, sel: 96 });
-
-      const promise = executeApiMeasureWorkflow({
-        action: 'calibrate_level',
-        measurement: {
-          target_spl_db: 75
-        }
-      });
-
-      await vi.advanceTimersByTimeAsync(1000);
-
-      const result = await promise;
-
-      // Adjustment: 75 - 95 = -20 dB, new level = -20 - 20 = -40 (not -60)
-      expect(mockClient.setGeneratorLevel).toHaveBeenCalledWith(-40, 'dBFS');
+    it('does not claim success or report a stale value when the final reading is absent', async () => {
+      mockClient.getSPLMeterLevels.mockResolvedValueOnce({ spl: 70 }).mockResolvedValueOnce({});
+      const result = await calibrate();
+      expect(result.data?.success).toBe(false);
+      expect(result.data?.levels?.estimated_spl_db).toBeUndefined();
+      expect(mockClient.executeGeneratorCommand).toHaveBeenLastCalledWith('Stop');
     });
 
-    it('should clamp adjustment to 0 dBFS maximum', async () => {
-      mockClient.setGeneratorSignal.mockResolvedValue(true);
-      mockClient.setGeneratorLevel.mockResolvedValue(true);
-      mockClient.executeGeneratorCommand.mockResolvedValue(true);
-      mockClient.getSPLMeterLevels.mockResolvedValue({ spl: 50, leq: 49, sel: 51 });
-
-      const promise = executeApiMeasureWorkflow({
-        action: 'calibrate_level',
-        measurement: {
-          target_spl_db: 75
-        }
-      });
-
-      await vi.advanceTimersByTimeAsync(1000);
-
-      const result = await promise;
-
-      // Adjustment: 75 - 50 = 25 dB, new level = -20 + 25 = 5, clamped to 0
-      expect(mockClient.setGeneratorLevel).toHaveBeenCalledWith(0, 'dBFS');
+    it('never plays if REW reports a hotter setting than requested', async () => {
+      mockClient.getGeneratorLevel.mockResolvedValue({ value: -10, unit: 'dBFS' });
+      const result = await calibrate();
+      expect(result.data?.success).toBe(false);
+      expect(mockClient.executeGeneratorCommand).not.toHaveBeenCalledWith('Play');
+      expect(mockClient.executeGeneratorCommand).toHaveBeenLastCalledWith('Stop');
     });
 
-    it('should handle missing SPL meter gracefully', async () => {
-      mockClient.setGeneratorSignal.mockResolvedValue(true);
-      mockClient.setGeneratorLevel.mockResolvedValue(true);
-      mockClient.executeGeneratorCommand.mockResolvedValue(true);
-      mockClient.getSPLMeterLevels.mockResolvedValue(null);
-
-      const promise = executeApiMeasureWorkflow({
-        action: 'calibrate_level',
-        measurement: {
-          target_spl_db: 75
-        }
-      });
-
-      await vi.advanceTimersByTimeAsync(1000);
-
-      const result = await promise;
-
-      expect(result.data?.levels?.recommendation).toContain('SPL meter not running');
-      expect(result.data?.levels?.recommendation).toContain('rew_api_spl_meter');
+    it('stops after a rejected level change and does not report the old reading as final', async () => {
+      mockClient.getSPLMeterLevels.mockResolvedValue({ spl: 70 });
+      mockClient.setGeneratorLevel.mockResolvedValueOnce(true).mockResolvedValueOnce(false);
+      const result = await calibrate();
+      expect(result.data?.success).toBe(false);
+      expect(result.data?.levels?.estimated_spl_db).toBeUndefined();
+      expect(mockClient.executeGeneratorCommand).toHaveBeenLastCalledWith('Stop');
     });
 
-    it('should stop generator after calibration', async () => {
-      mockClient.setGeneratorSignal.mockResolvedValue(true);
-      mockClient.setGeneratorLevel.mockResolvedValue(true);
-      mockClient.executeGeneratorCommand.mockResolvedValue(true);
-      mockClient.getSPLMeterLevels.mockResolvedValue({ spl: 75, leq: 74, sel: 76 });
-
-      const promise = executeApiMeasureWorkflow({
-        action: 'calibrate_level'
-      });
-
-      await vi.advanceTimersByTimeAsync(1000);
-
-      await promise;
-
-      expect(mockClient.executeGeneratorCommand).toHaveBeenCalledWith('Stop');
+    it('stops even when Play times out and the command may have taken effect', async () => {
+      mockClient.executeGeneratorCommand.mockResolvedValueOnce(true).mockRejectedValueOnce(new Error('Request timeout'));
+      const result = await calibrate();
+      expect(result.data?.success).toBe(false);
+      expect(mockClient.executeGeneratorCommand.mock.calls).toEqual([['Stop'], ['Play'], ['Stop']]);
+      expect(mockClient.getSPLMeterLevels).not.toHaveBeenCalled();
     });
 
-    it('should use default target SPL of 75 dB', async () => {
-      mockClient.setGeneratorSignal.mockResolvedValue(true);
-      mockClient.setGeneratorLevel.mockResolvedValue(true);
-      mockClient.executeGeneratorCommand.mockResolvedValue(true);
-      mockClient.getSPLMeterLevels.mockResolvedValue(null);
+    it('stops even when the meter read throws', async () => {
+      mockClient.getSPLMeterLevels.mockRejectedValue(new Error('Meter unavailable'));
+      const result = await calibrate();
+      expect(result.data?.success).toBe(false);
+      expect(mockClient.executeGeneratorCommand).toHaveBeenLastCalledWith('Stop');
+    });
 
-      const promise = executeApiMeasureWorkflow({
-        action: 'calibrate_level'
-      });
-
-      await vi.advanceTimersByTimeAsync(1000);
-
-      const result = await promise;
-
-      expect(result.data?.levels?.recommendation).toContain('75 dB SPL');
+    it('warns to stop or mute manually when Stop is not confirmed', async () => {
+      mockClient.executeGeneratorCommand.mockResolvedValueOnce(true).mockResolvedValueOnce(true).mockResolvedValueOnce(false);
+      mockClient.getSPLMeterLevels.mockResolvedValue({ spl: 75 });
+      const result = await calibrate();
+      expect(result.data?.success).toBe(false);
+      expect(result.data?.levels?.recommendation).toContain('mute your output now');
     });
   });
 
@@ -750,8 +686,8 @@ describe('executeApiMeasureWorkflow', () => {
       });
 
       expect(mockClient.setSweepConfig).toHaveBeenCalledWith({
-        startFreq: 10,
-        endFreq: 24000
+        startFrequency: 10,
+        endFrequency: 24000
       });
     });
 
@@ -783,19 +719,22 @@ describe('executeApiMeasureWorkflow', () => {
       expect(mockClient.setBlockingMode).toHaveBeenCalledWith(true);
     });
 
-    it('should detect Pro license requirement on 403', async () => {
+    it('should return manual-measure guidance when a Pro licence is required', async () => {
       mockClient.listMeasurements.mockResolvedValue([]);
       mockClient.setBlockingMode.mockResolvedValue(true);
-      mockClient.executeMeasureCommand.mockResolvedValue({ success: false, status: 403 });
+      mockClient.executeMeasureCommand.mockResolvedValue({ success: false, status: 401, proLicenseRequired: true });
 
       const result = await executeApiMeasureWorkflow({
         action: 'measure'
       });
 
       expect(result.data?.success).toBe(false);
-      expect(result.data?.message).toContain('REW Pro license');
+      expect(result.data?.message).toContain('manually');
+      expect(result.data?.message).toContain('continue');
       expect(result.data?.measurements?.[0].error).toBe('PRO_LICENSE_REQUIRED');
-      expect(result.data?.warnings).toContain('REW Pro license required for API-triggered measurements');
+      expect(result.data?.warnings?.[0]).toContain('measure manually');
+      expect(result.data?.baseline_measurement_ids).toEqual([]);
+      expect(result.data?.message).toContain('read_manual_measurement');
     });
 
     it('should return new measurement UUID on success', async () => {
@@ -830,7 +769,7 @@ describe('executeApiMeasureWorkflow', () => {
         action: 'measure'
       });
 
-      expect(result.data?.success).toBe(true);
+      expect(result.data?.success).toBe(false);
       expect(result.data?.warnings).toContain('Could not verify new measurement was created');
     });
 
@@ -854,8 +793,14 @@ describe('executeApiMeasureWorkflow', () => {
       mockGetActiveApiClient.mockReturnValue(mockClient as any);
     });
 
-    it('should use default L/R sequence when not provided', async () => {
-      mockClient.listMeasurements.mockResolvedValue([]);
+    function useNewUuidPerSweep() {
+      let reads = 0;
+      mockClient.listMeasurements.mockImplementation(async () =>
+        Array.from({ length: Math.floor((reads++ + 1) / 2) }, (_, i) => ({ uuid: `uuid-${i}` })));
+    }
+
+    it('uses generic sweep names rather than implying automatic speaker routing', async () => {
+      useNewUuidPerSweep();
       mockClient.setBlockingMode.mockResolvedValue(true);
       mockClient.setMeasureNotes.mockResolvedValue(true);
       mockClient.executeMeasureCommand.mockResolvedValue({ success: true, status: 200 });
@@ -868,13 +813,13 @@ describe('executeApiMeasureWorkflow', () => {
 
       const result = await promise;
 
-      expect(mockClient.setMeasureNotes).toHaveBeenCalledWith('Left Speaker');
-      expect(mockClient.setMeasureNotes).toHaveBeenCalledWith('Right Speaker');
+      expect(mockClient.setMeasureNotes).toHaveBeenCalledWith('Sweep 1');
+      expect(mockClient.setMeasureNotes).toHaveBeenCalledWith('Sweep 2');
       expect(result.data?.measurements).toHaveLength(2);
     });
 
     it('should iterate through measurements with delay', async () => {
-      mockClient.listMeasurements.mockResolvedValue([]);
+      useNewUuidPerSweep();
       mockClient.setBlockingMode.mockResolvedValue(true);
       mockClient.setMeasureNotes.mockResolvedValue(true);
       mockClient.setMeasureLevel.mockResolvedValue(true);
@@ -905,7 +850,7 @@ describe('executeApiMeasureWorkflow', () => {
     });
 
     it('should set notes for each measurement', async () => {
-      mockClient.listMeasurements.mockResolvedValue([]);
+      useNewUuidPerSweep();
       mockClient.setBlockingMode.mockResolvedValue(true);
       mockClient.setMeasureNotes.mockResolvedValue(true);
       mockClient.executeMeasureCommand.mockResolvedValue({ success: true, status: 200 });
@@ -933,7 +878,7 @@ describe('executeApiMeasureWorkflow', () => {
       mockClient.setBlockingMode.mockResolvedValue(true);
       mockClient.setMeasureNotes.mockResolvedValue(true);
       mockClient.executeMeasureCommand
-        .mockResolvedValueOnce({ success: false, status: 403 });
+        .mockResolvedValueOnce({ success: false, status: 401, proLicenseRequired: true });
 
       const result = await executeApiMeasureWorkflow({
         action: 'measure_sequence',
@@ -948,7 +893,7 @@ describe('executeApiMeasureWorkflow', () => {
       expect(mockClient.executeMeasureCommand).toHaveBeenCalledTimes(1);
       expect(result.data?.measurements).toHaveLength(1);
       expect(result.data?.measurements?.[0].error).toBe('PRO_LICENSE_REQUIRED');
-      expect(result.data?.warnings).toContain('REW Pro license required');
+      expect(result.data?.warnings?.[0]).toContain('measure this position manually');
     });
 
     it('should return array of MeasurementResult with UUIDs', async () => {
@@ -980,7 +925,12 @@ describe('executeApiMeasureWorkflow', () => {
     });
 
     it('should report partial success', async () => {
-      mockClient.listMeasurements.mockResolvedValue([]);
+      mockClient.listMeasurements
+        .mockResolvedValueOnce([])
+        .mockResolvedValueOnce([{ uuid: 'a' }])
+        .mockResolvedValueOnce([{ uuid: 'a' }])
+        .mockResolvedValueOnce([{ uuid: 'a' }])
+        .mockResolvedValueOnce([{ uuid: 'a' }, { uuid: 'b' }]);
       mockClient.setBlockingMode.mockResolvedValue(true);
       mockClient.setMeasureNotes.mockResolvedValue(true);
       mockClient.executeMeasureCommand
@@ -1008,6 +958,32 @@ describe('executeApiMeasureWorkflow', () => {
       expect(result.data?.measurements?.[0].success).toBe(true);
       expect(result.data?.measurements?.[1].success).toBe(false);
       expect(result.data?.measurements?.[2].success).toBe(true);
+    });
+  });
+
+  describe('read_manual_measurement action', () => {
+    beforeEach(() => mockGetActiveApiClient.mockReturnValue(mockClient as any));
+
+    it('identifies a new UUID despite reordering, without issuing any playback calls', async () => {
+      mockClient.listMeasurements.mockResolvedValue([{ uuid: 'new', name: 'Manual left' }, { uuid: 'old' }]);
+      const result = await executeApiMeasureWorkflow({ action: 'read_manual_measurement', baseline_measurement_ids: ['old'] });
+      expect(result.data?.measurements).toEqual([{ success: true, uuid: 'new', name: 'Manual left' }]);
+      expect(mockClient.listMeasurements).toHaveBeenCalledWith({ requireVerifiedIds: true });
+      expect(mockClient.executeMeasureCommand).not.toHaveBeenCalled();
+      expect(mockClient.executeGeneratorCommand).not.toHaveBeenCalled();
+    });
+
+    it('does not guess which measurement to use if two new UUIDs appear', async () => {
+      mockClient.listMeasurements.mockResolvedValue([{ uuid: 'a' }, { uuid: 'b' }]);
+      const result = await executeApiMeasureWorkflow({ action: 'read_manual_measurement', baseline_measurement_ids: [] });
+      expect(result.data?.success).toBe(false);
+      expect(result.data?.message).toContain('Multiple new');
+    });
+
+    it('does not interpret an omitted baseline as an empty session', async () => {
+      const result = await executeApiMeasureWorkflow({ action: 'read_manual_measurement' });
+      expect(result.status).toBe('error');
+      expect(mockClient.listMeasurements).not.toHaveBeenCalled();
     });
   });
 

@@ -9,6 +9,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { executeApiCalibrateSPL } from './api-calibrate-spl.js';
 import { REWApiError } from '../api/rew-api-error.js';
+import type { SPLValues, SPLMeterConfigInput } from '../api/schemas.js';
 
 // Mock getActiveApiClient
 vi.mock('./api-connect.js', () => ({
@@ -16,6 +17,7 @@ vi.mock('./api-connect.js', () => ({
 }));
 
 import { getActiveApiClient } from './api-connect.js';
+import { tuiEventBus } from '../events/index.js';
 const mockGetActiveApiClient = vi.mocked(getActiveApiClient);
 
 describe('executeApiCalibrateSPL', () => {
@@ -24,9 +26,9 @@ describe('executeApiCalibrateSPL', () => {
     setGeneratorSignal: vi.fn(),
     setGeneratorLevel: vi.fn(),
     executeGeneratorCommand: vi.fn(),
-    setSPLMeterConfig: vi.fn(),
+    setSPLMeterConfig: vi.fn<(id: number, config: SPLMeterConfigInput) => Promise<boolean>>(),
     executeSPLMeterCommand: vi.fn(),
-    getSPLMeterLevels: vi.fn()
+    getSPLMeterLevels: vi.fn<(id: number) => Promise<SPLValues>>()
   };
 
   beforeEach(() => {
@@ -67,7 +69,7 @@ describe('executeApiCalibrateSPL', () => {
       await vi.advanceTimersByTimeAsync(3000);
       await promise;
 
-      expect(mockClient.setGeneratorSignal).toHaveBeenCalledWith('Pink noise');
+      expect(mockClient.setGeneratorSignal).toHaveBeenCalledWith('pinknoise');
     });
 
     it('should set generator level to -20 dBFS', async () => {
@@ -352,12 +354,47 @@ describe('executeApiCalibrateSPL', () => {
       expect(result.data?.message).toContain('action: start');
     });
 
+    // REW reports -180 dB from a meter that is not running (observed on REW
+    // 5.40 Beta 153). Neither that nor a missing value is a reading to act on.
+    it.each([
+      ['a stopped meter (-180 dB)', -180],
+      ['a missing value', undefined],
+      ['a non-finite value', Number.NaN]
+    ])('should give no adjustment for %s', async (_label, spl) => {
+      mockClient.getSPLMeterLevels.mockResolvedValue({ spl, splWeighting: 'C', filter: 'Slow' });
+      const emit = vi.spyOn(tuiEventBus, 'emit');
+
+      const result = await executeApiCalibrateSPL({ action: 'check', target_spl: 85 });
+
+      expect(result.status).toBe('success');
+      expect(result.data?.success).toBe(false);
+      expect(result.data?.message).toContain('no usable reading');
+      expect(result.data?.message).toContain('Do not change your monitor volume');
+      expect(result.data?.calibration_status?.adjustment_db).toBeUndefined();
+      expect(result.data?.calibration_status?.guidance).toBeUndefined();
+      expect(result.data?.calibration_status?.within_tolerance).toBe(false);
+      expect(emit).not.toHaveBeenCalledWith('calibration:spl_reading', expect.anything());
+      emit.mockRestore();
+    });
+
+    it('should advise stepping up gradually when far below target', async () => {
+      // 45 dB against an 85 dB target is more likely room noise than quiet monitors.
+      mockClient.getSPLMeterLevels.mockResolvedValue({ spl: 45, splWeighting: 'C', filter: 'Slow' });
+
+      const result = await executeApiCalibrateSPL({ action: 'check', target_spl: 85 });
+
+      expect(result.data?.success).toBe(true);
+      expect(result.data?.calibration_status?.adjustment_db).toBe(40);
+      expect(result.data?.calibration_status?.guidance).toContain('a few dB at a time');
+      expect(result.data?.calibration_status?.guidance).not.toContain('Increase monitor volume by approximately');
+    });
+
     it('should read from specified meter_id', async () => {
       mockClient.getSPLMeterLevels.mockResolvedValue({
         spl: 85.0,
         leq: 84.5,
         sel: 85.0,
-        weighting: 'C',
+        splWeighting: 'C',
         filter: 'Slow'
       });
 
@@ -371,7 +408,7 @@ describe('executeApiCalibrateSPL', () => {
         spl: 85.0,
         leq: 84.5,
         sel: 85.0,
-        weighting: 'A',  // Different from default C
+        splWeighting: 'A',  // Different from default C
         filter: 'Slow'
       });
 
