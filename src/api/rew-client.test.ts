@@ -613,6 +613,37 @@ describe('REWApiClient', () => {
       expect(measurements).toEqual([]);
     });
 
+    it('should report a 404 with an HTML body as NOT_FOUND, not as a connection failure', async () => {
+      // REW serves its 404 page for an unknown route as HTML labelled application/json.
+      server.use(
+        http.get('http://127.0.0.1:4735/measurements/gone', () =>
+          new HttpResponse('<html><body><h2>404 Not found</h2></body></html>', {
+            status: 404,
+            headers: { 'Content-Type': 'application/json' }
+          }))
+      );
+      const client = new REWApiClient();
+      await expect(client.getMeasurement('gone')).rejects.toMatchObject({
+        code: 'NOT_FOUND',
+        httpStatus: 404
+      });
+    });
+
+    it("should pass on REW's explanation when it rejects a request", async () => {
+      server.use(
+        http.get('http://127.0.0.1:4735/application/blocking', () => HttpResponse.json(true)),
+        http.post('http://127.0.0.1:4735/measurements/test-uuid/command', () =>
+          HttpResponse.json(
+            { message: '5 is not a valid number of slices, the range is 10 to 1001' },
+            { status: 400 }
+          ))
+      );
+      const client = new REWApiClient();
+      await expect(client.getWaterfallData('test-uuid', { slices: 5 })).rejects.toThrow(
+        'Unexpected error (400): 5 is not a valid number of slices, the range is 10 to 1001'
+      );
+    });
+
     it('should handle empty measurement list gracefully', async () => {
       server.use(
         http.get('http://127.0.0.1:4735/measurements', () => {

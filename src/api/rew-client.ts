@@ -167,6 +167,18 @@ interface REWApiResponse {
 }
 
 /**
+ * REW's own status or error text: the `message` of an APIResponse body, or the
+ * body itself when REW replied with a bare string.
+ */
+function responseMessage(response: REWApiResponse): string | undefined {
+  const { data } = response;
+  const text = typeof data === 'string'
+    ? data
+    : (data as { message?: unknown } | null | undefined)?.message;
+  return typeof text === 'string' && text !== '' ? text : undefined;
+}
+
+/**
  * REW API Client Class
  */
 export class REWApiClient {
@@ -211,12 +223,17 @@ export class REWApiClient {
       }
 
       const response = await fetch(url, options);
-      let data;
-      const contentType = response.headers.get('content-type');
-      if (contentType?.includes('application/json')) {
-        data = await response.json();
-      } else {
-        data = await response.text();
+      const text = await response.text();
+      let data: unknown = text;
+      if (response.headers.get('content-type')?.includes('application/json')) {
+        // REW labels some non-JSON bodies as JSON (its 404 page for a route that
+        // no longer exists is HTML). Keep the text so the real status is
+        // reported instead of a parse error posing as a connection failure.
+        try {
+          data = JSON.parse(text);
+        } catch {
+          // Not JSON after all; `data` stays as the raw text.
+        }
       }
 
       return {
@@ -268,8 +285,10 @@ export class REWApiClient {
         408
       );
     }
+    // REW explains a rejected request in the body ("5 is not a valid number of
+    // slices, the range is 10 to 1001"); pass that on rather than "Unknown".
     throw new REWApiError(
-      `Unexpected error (${response.status}): ${response.error || 'Unknown'}`,
+      `Unexpected error (${response.status}): ${response.error || responseMessage(response) || 'Unknown'}`,
       'INTERNAL_ERROR',
       response.status
     );
