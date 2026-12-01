@@ -25,6 +25,7 @@ import {
   type EqTargetSettings,
   type EqRoomCurveSettings,
   type EQDefaults,
+  type EQDefaultsUpdate,
   type RTACapturedData,
   type SPLValues,
   type SPLMeterConfiguration,
@@ -809,21 +810,12 @@ export class REWApiClient {
       'smoothing': options?.smoothing ?? 'None',
     };
 
-    const wasBlocking = await this.getBlockingMode();
-    let response;
-    try {
-      if (!wasBlocking) {
-        await this.setBlockingMode(true);
-      }
-      response = await this.request('POST', `/measurements/${uuid}/command`, {
+    const response = await this.withBlockingMode(() =>
+      this.request('POST', `/measurements/${uuid}/command`, {
         command: 'Generate waterfall',
         parameters,
-      });
-    } finally {
-      if (!wasBlocking) {
-        await this.setBlockingMode(false);
-      }
-    }
+      })
+    );
 
     if (response.status !== 200 && response.status !== 202) {
       this.handleResponseError(response, `Waterfall data for ${uuid}`);
@@ -900,15 +892,19 @@ export class REWApiClient {
     // first be generated with the "Generate RT60" command; until then REW replies
     // with a { message } object and a 4xx status (handled above).
     const bands = Object.values(response.data as Record<string, RT60Result>)
-      .filter((b): b is RT60Result => b !== null && typeof b === 'object' && 'fc' in b)
-      .sort((a, b) => (a.fc ?? 0) - (b.fc ?? 0));
+      .filter((b): b is RT60Result & { fc: number } =>
+        b !== null && typeof b === 'object' && typeof b.fc === 'number')
+      .sort((a, b) => a.fc - b.fc);
 
+    // REW omits a metric it could not derive for a band (too little decay
+    // range, for example). That is reported as null: a 0 would read as a
+    // measured decay time of zero seconds.
     const result = {
-      frequencies_hz: bands.map((b) => b.fc ?? 0),
-      t20_seconds: bands.map((b) => b.T20 ?? 0),
-      t30_seconds: bands.map((b) => b.T30 ?? 0),
-      edt_seconds: bands.map((b) => b.EDT ?? 0),
-      topt_seconds: bands.map((b) => b.Topt ?? 0),
+      frequencies_hz: bands.map((b) => b.fc),
+      t20_seconds: bands.map((b) => b.T20 ?? null),
+      t30_seconds: bands.map((b) => b.T30 ?? null),
+      edt_seconds: bands.map((b) => b.EDT ?? null),
+      topt_seconds: bands.map((b) => b.Topt ?? null),
     };
 
     return validateApiResponse(RT60Schema, result, 'getRT60');
@@ -929,6 +925,27 @@ export class REWApiClient {
   async getBlockingMode(): Promise<boolean> {
     const response = await this.request('GET', '/application/blocking');
     return response.status === 200 && response.data === true;
+  }
+
+  /**
+   * Run `action` with blocking mode enabled, then restore the previous mode.
+   *
+   * In blocking mode REW answers a command only once it has finished, so the
+   * outcome (a ProcessResult, or the UUID of an imported measurement) is in the
+   * response itself rather than in a result that has to be polled for.
+   */
+  private async withBlockingMode<T>(action: () => Promise<T>): Promise<T> {
+    const wasBlocking = await this.getBlockingMode();
+    try {
+      if (!wasBlocking) {
+        await this.setBlockingMode(true);
+      }
+      return await action();
+    } finally {
+      if (!wasBlocking) {
+        await this.setBlockingMode(false);
+      }
+    }
   }
 
   // ============================================================
@@ -1702,32 +1719,51 @@ export class REWApiClient {
    * REW has no standalone `/measurements/arithmetic` endpoint; arithmetic is the
    * "Arithmetic" process command routed through `/measurements/process-measurements`
    * with the chosen function (from `getArithmeticFunctions`, e.g. "A + B", "A - B",
-   * "A * B", "A / B") supplied as the `function` parameter. The resulting new
-   * measurement is read back from `/measurements/process-result`.
+   * "A * B", "A / B") supplied as the `function` parameter.
+   *
+   * The request runs in blocking mode, where REW answers with the finished
+   * ProcessResult (a JSON string in `message`) naming the new measurement.
+   * Reading `/measurements/process-result` after a non-blocking request is not
+   * safe: until the process finishes it still holds the previous result.
+   * Success therefore means REW reported the UUID of the measurement it made.
    */
   async executeArithmetic(func: string, measurementA: string, measurementB: string): Promise<{
     success: boolean;
     uuid?: string;
+    /** REW's explanation when the operation did not produce a measurement. */
+    message?: string;
   }> {
-    const process = await this.processMeasurements(
-      [measurementA, measurementB],
-      'Arithmetic',
-      { function: func }
+    const response = await this.withBlockingMode(() =>
+      this.request('POST', '/measurements/process-measurements', {
+        processName: 'Arithmetic',
+        measurementUUIDs: [measurementA, measurementB],
+        parameters: { function: func },
+      })
     );
-    if (!process.success) {
-      return { success: false };
+    const message = responseMessage(response);
+
+    if (response.status === 202) {
+      return {
+        success: false,
+        message: `REW accepted the operation but had not finished it (${message ?? 'no status given'}). ` +
+          'Check the measurement list before retrying.'
+      };
+    }
+    if (response.status !== 200) {
+      return { success: false, message: message ?? response.error ?? `HTTP ${response.status}` };
     }
 
-    const resultResponse = await this.request('GET', '/measurements/process-result');
-    const result = resultResponse.data as {
-      results?: Record<string, { UUID?: string }>;
-    } | undefined;
-    const firstResult = result?.results ? Object.values(result.results)[0] : undefined;
-
-    return {
-      success: true,
-      uuid: firstResult?.UUID,
-    };
+    let uuid: string | undefined;
+    try {
+      const result = JSON.parse(message ?? '') as { results?: Record<string, { UUID?: unknown }> };
+      const first = Object.values(result.results ?? {})[0]?.UUID;
+      uuid = typeof first === 'string' ? first : undefined;
+    } catch {
+      // Not a ProcessResult; reported below with REW's text.
+    }
+    return uuid !== undefined
+      ? { success: true, uuid }
+      : { success: false, message: message ?? 'REW did not report the new measurement' };
   }
 
   /**
@@ -2399,24 +2435,31 @@ export class REWApiClient {
    * Set default EQ settings.
    *
    * Dispatches each provided key to its dedicated endpoint (POST /eq/default-*).
-   * Returns true only if every attempted update succeeded. Keys left undefined
-   * are not touched; passing an empty object is a no-op that returns false.
+   * Keys left undefined are not touched. The four updates are independent in
+   * REW, so one can be rejected after another was applied; the result names
+   * which sections went through and which did not. `success` is true only
+   * when at least one section was sent and REW accepted all of them.
    */
-  async setEQDefaults(defaults: EQDefaults): Promise<boolean> {
-    const results: boolean[] = [];
+  async setEQDefaults(defaults: EQDefaults): Promise<EQDefaultsUpdate> {
+    const updated: Array<keyof EQDefaults> = [];
+    const failed: Array<keyof EQDefaults> = [];
+    const record = (section: keyof EQDefaults, accepted: boolean): void => {
+      (accepted ? updated : failed).push(section);
+    };
+
     if (defaults.equaliser !== undefined) {
-      results.push(await this.setDefaultEqualiser(defaults.equaliser));
+      record('equaliser', await this.setDefaultEqualiser(defaults.equaliser));
     }
     if (defaults.targetSettings !== undefined) {
-      results.push(await this.setDefaultTargetSettings(defaults.targetSettings));
+      record('targetSettings', await this.setDefaultTargetSettings(defaults.targetSettings));
     }
     if (defaults.targetLevel !== undefined) {
-      results.push(await this.setDefaultTargetLevel(defaults.targetLevel));
+      record('targetLevel', await this.setDefaultTargetLevel(defaults.targetLevel));
     }
     if (defaults.roomCurveSettings !== undefined) {
-      results.push(await this.setDefaultRoomCurveSettings(defaults.roomCurveSettings));
+      record('roomCurveSettings', await this.setDefaultRoomCurveSettings(defaults.roomCurveSettings));
     }
-    return results.length > 0 && results.every(Boolean);
+    return { success: updated.length > 0 && failed.length === 0, updated, failed };
   }
 
   /**
@@ -2526,6 +2569,10 @@ export class REWApiClient {
    *
    * The measurement must currently be in `groupId`; otherwise this is a no-op
    * that returns false (nothing was removed from the requested group).
+   *
+   * If the throwaway group cannot be deleted the measurement is moved back, so
+   * a false result always means it is still in `groupId`. If it cannot be moved
+   * back either, this throws and names the group it was left in.
    */
   async removeMeasurementFromGroup(groupId: string, measurementUuid: string): Promise<boolean> {
     // Guard: only act if the measurement is actually in the requested group.
@@ -2539,13 +2586,33 @@ export class REWApiClient {
 
     // Move the measurement into a throwaway group (removes it from groupId),
     // then delete that group to leave the measurement ungrouped.
-    const temp = await this.createGroup(`__rew-mcp-ungroup-${measurementUuid}__`);
+    const tempName = `__rew-mcp-ungroup-${measurementUuid}__`;
+    const temp = await this.createGroup(tempName);
     if (!temp.id) {
       return false;
     }
-    const moved = await this.addMeasurementToGroup(temp.id, measurementUuid);
-    const deleted = await this.deleteGroup(temp.id);
-    return moved && deleted;
+    if (!await this.addMeasurementToGroup(temp.id, measurementUuid)) {
+      // Nothing moved; only the empty throwaway group needs clearing up.
+      await this.deleteGroup(temp.id);
+      return false;
+    }
+    if (await this.deleteGroup(temp.id)) {
+      return true;
+    }
+
+    // The measurement is now in a group the caller never asked for. Put it
+    // back, then try once more to drop the (now empty) throwaway group.
+    const restored = await this.addMeasurementToGroup(groupId, measurementUuid);
+    await this.deleteGroup(temp.id);
+    if (!restored) {
+      throw new REWApiError(
+        `Ungrouping was interrupted: measurement ${measurementUuid} is now in the temporary group "${tempName}" (${temp.id}). ` +
+          'Delete that group in REW to leave the measurement ungrouped.',
+        'INTERNAL_ERROR',
+        500
+      );
+    }
+    return false;
   }
 
   // ============================================================

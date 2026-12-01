@@ -176,6 +176,15 @@ export interface EQDefaults {
   roomCurveSettings?: EqRoomCurveSettings;
 }
 
+// Outcome of updating EQ defaults. Each section is its own REW request, so an
+// update can be partly applied: `updated` sections are in effect even when
+// `failed` is not empty.
+export interface EQDefaultsUpdate {
+  success: boolean;
+  updated: Array<keyof EQDefaults>;
+  failed: Array<keyof EQDefaults>;
+}
+
 // SPL meter live readout (/spl-meter/{id}/levels → SPLValues).
 export interface SPLValues {
   meterNumber?: number;
@@ -327,13 +336,14 @@ export const WaterfallSchema = z.object({
 
 export type WaterfallData = z.infer<typeof WaterfallSchema>;
 
-// RT60 data schema
+// RT60 data schema. Each series is aligned with frequencies_hz; an entry is
+// null where REW could not derive that metric for the band.
 export const RT60Schema = z.object({
   frequencies_hz: z.array(z.number()),
-  t20_seconds: z.array(z.number()),
-  t30_seconds: z.array(z.number()),
-  edt_seconds: z.array(z.number()),
-  topt_seconds: z.array(z.number()).optional()
+  t20_seconds: z.array(z.number().nullable()),
+  t30_seconds: z.array(z.number().nullable()),
+  edt_seconds: z.array(z.number().nullable()),
+  topt_seconds: z.array(z.number().nullable()).optional()
 }).passthrough();
 
 export type RT60Data = z.infer<typeof RT60Schema>;

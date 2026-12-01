@@ -17,6 +17,7 @@ vi.mock('./api-connect.js', () => ({
 }));
 
 import { getActiveApiClient } from './api-connect.js';
+import { tuiEventBus } from '../events/index.js';
 const mockGetActiveApiClient = vi.mocked(getActiveApiClient);
 
 describe('executeApiCalibrateSPL', () => {
@@ -351,6 +352,41 @@ describe('executeApiCalibrateSPL', () => {
       expect(result.data?.success).toBe(false);
       expect(result.data?.message).toContain('Failed to read SPL meter');
       expect(result.data?.message).toContain('action: start');
+    });
+
+    // REW reports -180 dB from a meter that is not running (observed on REW
+    // 5.40 Beta 153). Neither that nor a missing value is a reading to act on.
+    it.each([
+      ['a stopped meter (-180 dB)', -180],
+      ['a missing value', undefined],
+      ['a non-finite value', Number.NaN]
+    ])('should give no adjustment for %s', async (_label, spl) => {
+      mockClient.getSPLMeterLevels.mockResolvedValue({ spl, splWeighting: 'C', filter: 'Slow' });
+      const emit = vi.spyOn(tuiEventBus, 'emit');
+
+      const result = await executeApiCalibrateSPL({ action: 'check', target_spl: 85 });
+
+      expect(result.status).toBe('success');
+      expect(result.data?.success).toBe(false);
+      expect(result.data?.message).toContain('no usable reading');
+      expect(result.data?.message).toContain('Do not change your monitor volume');
+      expect(result.data?.calibration_status?.adjustment_db).toBeUndefined();
+      expect(result.data?.calibration_status?.guidance).toBeUndefined();
+      expect(result.data?.calibration_status?.within_tolerance).toBe(false);
+      expect(emit).not.toHaveBeenCalledWith('calibration:spl_reading', expect.anything());
+      emit.mockRestore();
+    });
+
+    it('should advise stepping up gradually when far below target', async () => {
+      // 45 dB against an 85 dB target is more likely room noise than quiet monitors.
+      mockClient.getSPLMeterLevels.mockResolvedValue({ spl: 45, splWeighting: 'C', filter: 'Slow' });
+
+      const result = await executeApiCalibrateSPL({ action: 'check', target_spl: 85 });
+
+      expect(result.data?.success).toBe(true);
+      expect(result.data?.calibration_status?.adjustment_db).toBe(40);
+      expect(result.data?.calibration_status?.guidance).toContain('a few dB at a time');
+      expect(result.data?.calibration_status?.guidance).not.toContain('Increase monitor volume by approximately');
     });
 
     it('should read from specified meter_id', async () => {

@@ -552,6 +552,25 @@ describe('REWApiClient', () => {
       expect(rt60.topt_seconds?.[1]).toBeCloseTo(0.36, 2);
     });
 
+    it('should report metrics REW could not derive as null, not zero seconds', async () => {
+      server.use(
+        http.get('http://127.0.0.1:4735/measurements/test-uuid/rt60', () => {
+          return HttpResponse.json({
+            // REW keeps the unit but omits the value when a band lacks the decay range.
+            '63.0': { fc: 63.0, octaveFrac: 1, EDT: 0.4, edtUnit: 's', t20Unit: 's', t30Unit: 's', toptUnit: 's' },
+            '125.0': { fc: 125.0, octaveFrac: 1, EDT: 0.32, T20: 0.3, T30: 0.35, Topt: 0.36 }
+          });
+        })
+      );
+      const client = new REWApiClient();
+      const rt60 = await client.getRT60('test-uuid');
+      expect(rt60.frequencies_hz).toEqual([63, 125]);
+      expect(rt60.edt_seconds).toEqual([0.4, 0.32]);
+      expect(rt60.t20_seconds).toEqual([null, 0.3]);
+      expect(rt60.t30_seconds).toEqual([null, 0.35]);
+      expect(rt60.topt_seconds).toEqual([null, 0.36]);
+    });
+
     it('should pass octaveFrac parameter to RT60 endpoint', async () => {
       let capturedUrl: string | undefined;
       server.use(
@@ -1655,25 +1674,27 @@ describe('REWApiClient', () => {
         http.post('http://127.0.0.1:4735/eq/default-room-curve-settings', () => { hits.push('room'); return HttpResponse.json({ message: 'ok' }); })
       );
       const client = new REWApiClient();
-      const ok = await client.setEQDefaults({ equaliser, targetLevel: 99 });
-      expect(ok).toBe(true);
+      const result = await client.setEQDefaults({ equaliser, targetLevel: 99 });
+      expect(result).toEqual({ success: true, updated: ['equaliser', 'targetLevel'], failed: [] });
       expect(hits.sort()).toEqual(['equaliser', 'level']);
     });
 
-    it('should return false for an empty setEQDefaults payload', async () => {
+    it('should not report success for an empty setEQDefaults payload', async () => {
       const client = new REWApiClient();
-      const ok = await client.setEQDefaults({});
-      expect(ok).toBe(false);
+      const result = await client.setEQDefaults({});
+      expect(result).toEqual({ success: false, updated: [], failed: [] });
     });
 
-    it('should return false when any dispatched update fails', async () => {
+    it('should name the applied and the rejected sections of a partial update', async () => {
       server.use(
         http.post('http://127.0.0.1:4735/eq/default-equaliser', () => HttpResponse.json({ message: 'ok' })),
-        http.post('http://127.0.0.1:4735/eq/default-target-settings', () => new HttpResponse(null, { status: 500 }))
+        http.post('http://127.0.0.1:4735/eq/default-target-settings', () =>
+          HttpResponse.json({ message: 'Nope is not a valid shape' }, { status: 400 }))
       );
       const client = new REWApiClient();
-      const ok = await client.setEQDefaults({ equaliser, targetSettings });
-      expect(ok).toBe(false);
+      const result = await client.setEQDefaults({ equaliser, targetSettings });
+      // The equaliser was already applied by the time the target settings were rejected.
+      expect(result).toEqual({ success: false, updated: ['equaliser'], failed: ['targetSettings'] });
     });
   });
 
@@ -1800,6 +1821,80 @@ describe('REWApiClient', () => {
       expect(calls).toEqual(['create', 'move', 'delete']);
     });
 
+    it('should move the measurement back when the throwaway group cannot be deleted', async () => {
+      const calls: string[] = [];
+      let deleteAttempts = 0;
+      server.use(
+        http.get('http://127.0.0.1:4735/groups/g1/measurements', () =>
+          HttpResponse.json([{ uuid: 'meas-uuid' }])),
+        http.post('http://127.0.0.1:4735/groups', () => HttpResponse.json({ name: 'tmp', uuid: 'tmp-uuid' })),
+        http.post('http://127.0.0.1:4735/groups/tmp-uuid/measurements', () => {
+          calls.push('move to temp');
+          return HttpResponse.json({ message: 'added' });
+        }),
+        http.delete('http://127.0.0.1:4735/groups/tmp-uuid', () => {
+          deleteAttempts++;
+          calls.push(`delete temp #${deleteAttempts}`);
+          // The first delete fails while the measurement is inside; the retry
+          // on the emptied group goes through.
+          return deleteAttempts === 1
+            ? HttpResponse.json({ message: 'busy' }, { status: 500 })
+            : HttpResponse.json({ message: 'Group deleted' });
+        }),
+        http.post('http://127.0.0.1:4735/groups/g1/measurements', async ({ request }) => {
+          calls.push(`move back ${JSON.stringify(await request.json())}`);
+          return HttpResponse.json({ message: 'added' });
+        })
+      );
+      const client = new REWApiClient();
+      const ok = await client.removeMeasurementFromGroup('g1', 'meas-uuid');
+      // false now means what it says: the measurement is still in g1.
+      expect(ok).toBe(false);
+      expect(calls).toEqual([
+        'move to temp',
+        'delete temp #1',
+        'move back {"uuid":"meas-uuid"}',
+        'delete temp #2'
+      ]);
+    });
+
+    it('should name the temporary group when the measurement cannot be moved back', async () => {
+      server.use(
+        http.get('http://127.0.0.1:4735/groups/g1/measurements', () =>
+          HttpResponse.json([{ uuid: 'meas-uuid' }])),
+        http.post('http://127.0.0.1:4735/groups', () => HttpResponse.json({ name: 'tmp', uuid: 'tmp-uuid' })),
+        http.post('http://127.0.0.1:4735/groups/tmp-uuid/measurements', () => HttpResponse.json({ message: 'added' })),
+        http.delete('http://127.0.0.1:4735/groups/tmp-uuid', () => HttpResponse.json({ message: 'busy' }, { status: 500 })),
+        http.post('http://127.0.0.1:4735/groups/g1/measurements', () => HttpResponse.json({ message: 'busy' }, { status: 500 }))
+      );
+      const client = new REWApiClient();
+      await expect(client.removeMeasurementFromGroup('g1', 'meas-uuid')).rejects.toThrow(
+        /temporary group "__rew-mcp-ungroup-meas-uuid__" \(tmp-uuid\)/
+      );
+    });
+
+    it('should clear up the throwaway group when the move into it fails', async () => {
+      const calls: string[] = [];
+      server.use(
+        http.get('http://127.0.0.1:4735/groups/g1/measurements', () =>
+          HttpResponse.json([{ uuid: 'meas-uuid' }])),
+        http.post('http://127.0.0.1:4735/groups', () => HttpResponse.json({ name: 'tmp', uuid: 'tmp-uuid' })),
+        http.post('http://127.0.0.1:4735/groups/tmp-uuid/measurements', () => {
+          calls.push('move');
+          return HttpResponse.json({ message: 'no' }, { status: 400 });
+        }),
+        http.delete('http://127.0.0.1:4735/groups/tmp-uuid', () => {
+          calls.push('delete');
+          return HttpResponse.json({ message: 'Group deleted' });
+        })
+      );
+      const client = new REWApiClient();
+      const ok = await client.removeMeasurementFromGroup('g1', 'meas-uuid');
+      expect(ok).toBe(false);
+      // No move-back is attempted: the measurement never left g1.
+      expect(calls).toEqual(['move', 'delete']);
+    });
+
     it('should be a no-op when the measurement is not in the group', async () => {
       let createCalled = false;
       server.use(
@@ -1875,6 +1970,117 @@ describe('REWApiClient', () => {
       const result = await client.executeMeasureCommand('Measure');
       expect(result.success).toBe(true);
       expect(result.proLicenseRequired).toBe(false);
+    });
+  });
+
+  // Shapes and messages below are those observed on a live REW (5.40 Beta 153,
+  // API 0.9.9), including the wording of its status messages.
+  describe('Blocking-mode commands', () => {
+    /** Mock /application/blocking and record every mode REW was switched to. */
+    function mockBlocking(initial = false): { current: () => boolean; changes: boolean[] } {
+      let enabled = initial;
+      const changes: boolean[] = [];
+      server.use(
+        http.get('http://127.0.0.1:4735/application/blocking', () => HttpResponse.json(enabled)),
+        http.post('http://127.0.0.1:4735/application/blocking', async ({ request }) => {
+          enabled = (await request.json()) === true;
+          changes.push(enabled);
+          return HttpResponse.json({ message: enabled ? 'Blocking enabled' : 'Blocking disabled' });
+        })
+      );
+      return { current: () => enabled, changes };
+    }
+
+    describe('executeArithmetic()', () => {
+      it('should return the UUID from the blocking ProcessResult and restore blocking mode', async () => {
+        const blocking = mockBlocking(false);
+        let body: unknown;
+        let blockingDuringRequest: boolean | undefined;
+        server.use(
+          http.post('http://127.0.0.1:4735/measurements/process-measurements', async ({ request }) => {
+            body = await request.json();
+            blockingDuringRequest = blocking.current();
+            return HttpResponse.json({
+              message: JSON.stringify({
+                processName: 'Arithmetic ID 16',
+                message: 'Completed',
+                results: { '16': { 'New measurement': 'A times B', UUID: '541b6c43-6ee3-4e6d-8318-7b06d01871cb' } }
+              })
+            });
+          })
+        );
+        const client = new REWApiClient();
+        const result = await client.executeArithmetic('A * B', 'uuid-a', 'uuid-b');
+
+        expect(result).toEqual({ success: true, uuid: '541b6c43-6ee3-4e6d-8318-7b06d01871cb' });
+        expect(body).toEqual({
+          processName: 'Arithmetic',
+          measurementUUIDs: ['uuid-a', 'uuid-b'],
+          parameters: { function: 'A * B' }
+        });
+        expect(blockingDuringRequest).toBe(true);
+        expect(blocking.changes).toEqual([true, false]);
+      });
+
+      it('should leave blocking mode alone when it was already enabled', async () => {
+        const blocking = mockBlocking(true);
+        server.use(
+          http.post('http://127.0.0.1:4735/measurements/process-measurements', () =>
+            HttpResponse.json({ message: JSON.stringify({ results: { '1': { UUID: 'new-uuid' } } }) }))
+        );
+        const client = new REWApiClient();
+        await client.executeArithmetic('A + B', 'uuid-a', 'uuid-b');
+        expect(blocking.changes).toEqual([]);
+      });
+
+      it("should fail with REW's message when the function is rejected", async () => {
+        const blocking = mockBlocking(false);
+        server.use(
+          http.post('http://127.0.0.1:4735/measurements/process-measurements', () =>
+            HttpResponse.json(
+              { message: 'A plus B is not a recognised arithmetic function', validValues: ['A + B'] },
+              { status: 400 }
+            ))
+        );
+        const client = new REWApiClient();
+        const result = await client.executeArithmetic('A plus B', 'uuid-a', 'uuid-b');
+        expect(result).toEqual({
+          success: false,
+          message: 'A plus B is not a recognised arithmetic function'
+        });
+        expect(blocking.current()).toBe(false);
+      });
+
+      it('should not claim success while REW is still working (202)', async () => {
+        mockBlocking(false);
+        let resultRead = false;
+        server.use(
+          http.post('http://127.0.0.1:4735/measurements/process-measurements', () =>
+            HttpResponse.json({ message: 'Arithmetic ID 15 in progress' }, { status: 202 })),
+          // The previous process's result is still what this endpoint holds.
+          http.get('http://127.0.0.1:4735/measurements/process-result', () => {
+            resultRead = true;
+            return HttpResponse.json({ results: { '14': { UUID: 'stale-uuid' } } });
+          })
+        );
+        const client = new REWApiClient();
+        const result = await client.executeArithmetic('A + B', 'uuid-a', 'uuid-b');
+        expect(result.success).toBe(false);
+        expect(result.uuid).toBeUndefined();
+        expect(result.message).toContain('Arithmetic ID 15 in progress');
+        expect(resultRead).toBe(false);
+      });
+
+      it('should fail when REW answers 200 without naming a measurement', async () => {
+        mockBlocking(true);
+        server.use(
+          http.post('http://127.0.0.1:4735/measurements/process-measurements', () =>
+            HttpResponse.json({ message: 'OK' }))
+        );
+        const client = new REWApiClient();
+        const result = await client.executeArithmetic('A + B', 'uuid-a', 'uuid-b');
+        expect(result).toEqual({ success: false, message: 'OK' });
+      });
     });
   });
 });

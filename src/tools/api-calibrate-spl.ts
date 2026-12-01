@@ -31,6 +31,19 @@ export const ApiCalibrateSPLInputSchema = z.object({
 
 export type ApiCalibrateSPLInput = z.infer<typeof ApiCalibrateSPLInputSchema>;
 
+/**
+ * Lowest reading taken to be a real measurement. REW reports -180 dB from a
+ * meter that is not running, and a quiet room sits well above 20 dB SPL.
+ */
+const MIN_PLAUSIBLE_SPL_DB = 20;
+
+/**
+ * Above this shortfall the reading is more likely room noise (generator
+ * silent, wrong output) than quiet monitors, so the guidance is to step up
+ * gradually instead of naming one large increase.
+ */
+const LARGE_INCREASE_DB = 10;
+
 export interface ApiCalibrateSPLResult {
   action: string;
   success: boolean;
@@ -169,8 +182,26 @@ export async function executeApiCalibrateSPL(input: ApiCalibrateSPLInput): Promi
           };
         }
 
-        // Step 2: Calculate adjustment
-        const currentSPL = levels.spl ?? 0;
+        // Step 2: Calculate adjustment. Without a usable reading there is
+        // nothing to base one on, and guessing would tell the user to raise
+        // their monitors by the whole target level or more.
+        const currentSPL = levels.spl;
+        if (typeof currentSPL !== 'number' || !Number.isFinite(currentSPL) || currentSPL < MIN_PLAUSIBLE_SPL_DB) {
+          return {
+            status: 'success',
+            data: {
+              action: 'check',
+              success: false,
+              message: 'The SPL meter gave no usable reading, so no adjustment can be given. Do not change your monitor volume. Check that the meter is running and receiving the microphone, then check again.',
+              calibration_status: {
+                target_spl: validated.target_spl,
+                within_tolerance: false,
+                tolerance_db: validated.tolerance_db,
+                weighting: validated.weighting
+              }
+            }
+          };
+        }
         const adjustment = validated.target_spl - currentSPL;
 
         // Step 3: Determine within tolerance
@@ -180,6 +211,8 @@ export async function executeApiCalibrateSPL(input: ApiCalibrateSPLInput): Promi
         let guidance: string;
         if (withinTolerance) {
           guidance = `Target achieved! Current level is within tolerance (${currentSPL.toFixed(1)} dB${levels.splWeighting ?? ''}). Use action: stop to end calibration.`;
+        } else if (adjustment > LARGE_INCREASE_DB) {
+          guidance = `Too quiet by about ${adjustment.toFixed(1)} dB. That is a large gap: confirm pink noise is audible from the monitors, then raise the volume a few dB at a time and check again after each step rather than making the whole change at once.`;
         } else if (adjustment > 0) {
           guidance = `Too quiet. Increase monitor volume by approximately ${Math.abs(adjustment).toFixed(1)} dB, then check again.`;
         } else {

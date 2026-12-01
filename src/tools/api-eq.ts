@@ -40,6 +40,10 @@ export interface ApiEQResult {
   manufacturers?: string[];
   defaults?: unknown;
   house_curve?: unknown;
+  /** set_defaults: sections REW applied. */
+  updated?: string[];
+  /** set_defaults: sections REW rejected. Sections in `updated` are still in effect. */
+  failed?: string[];
 }
 
 /**
@@ -112,16 +116,28 @@ export async function executeApiEQ(input: ApiEQInput): Promise<ToolResponse<ApiE
           };
         }
 
-        const success = await client.setEQDefaults(validated.defaults as EQDefaults);
+        const { success, updated, failed } = await client.setEQDefaults(validated.defaults as EQDefaults);
+
+        let message: string;
+        if (success) {
+          message = `EQ defaults updated: ${updated.join(', ')}`;
+        } else if (failed.length === 0) {
+          message = 'Nothing to update (provide at least one of: equaliser, targetSettings, targetLevel, roomCurveSettings)';
+        } else if (updated.length === 0) {
+          message = `REW rejected the update to: ${failed.join(', ')}. No EQ defaults were changed.`;
+        } else {
+          message = `EQ defaults only partly updated. REW applied ${updated.join(', ')} but rejected ${failed.join(', ')}; ` +
+            'the applied sections are already in effect. Use action: get_defaults to see the current state.';
+        }
 
         return {
           status: 'success',
           data: {
             action: 'set_defaults',
             success,
-            message: success
-              ? 'EQ defaults updated'
-              : 'Failed to update EQ defaults (provide at least one of: equaliser, targetSettings, targetLevel, roomCurveSettings)'
+            message,
+            updated,
+            failed
           }
         };
       }
