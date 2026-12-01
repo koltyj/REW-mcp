@@ -126,7 +126,7 @@ export function registerTools(server: Server): void {
         {
           name: 'rew_api_audio',
           title: 'Configure REW Audio',
-          description: 'Configure REW audio devices via API. Actions: status, list_devices, set_input, set_output, set_sample_rate. Use to select measurement mic and output device.',
+          description: 'Configure REW audio devices via API. Actions: status, list_devices, set_input, set_output, set_sample_rate, get_channels (input, reference and output channel routing), set_input_channel, set_output_mapping, get_output_cal. Use to select measurement mic and output device.',
           inputSchema: zodToJsonSchema(ApiAudioInputSchema)
         },
         {
@@ -144,7 +144,7 @@ export function registerTools(server: Server): void {
         {
           name: 'rew_api_measure_workflow',
           title: 'REW Measurement Workflow',
-          description: 'Complete measurement workflow orchestration. Actions: setup (auto-configure devices), check_levels (verify signal chain), calibrate_level (target SPL), measure (single sweep), measure_sequence (L/R or multi-position). Handles device selection, blocking mode, and result retrieval automatically. Note: Sweep measurements require REW Pro license.',
+          description: 'Complete measurement workflow orchestration. Actions: setup (auto-configure devices), check_levels (verify signal chain), calibrate_level (target SPL, 60-80 dB, with a running calibrated SPL meter), measure (single sweep), measure_sequence (repeated sweeps), read_manual_measurement (identify a sweep the user ran by hand), get_status. Sweeps play through the output currently selected in REW; output_channel does not change routing. Automated sweeps require a REW Pro license: without one, measure returns baseline_measurement_ids, the user runs one sweep in REW, and read_manual_measurement with that baseline returns the new measurement.',
           inputSchema: zodToJsonSchema(ApiMeasureWorkflowInputSchema)
         },
         {
