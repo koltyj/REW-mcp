@@ -2082,5 +2082,335 @@ describe('REWApiClient', () => {
         expect(result).toEqual({ success: false, message: 'OK' });
       });
     });
+
+    describe('Import methods', () => {
+      const UUID_1 = '0ac7ef79-ab60-4a9a-8f96-93b913e6835c';
+      const UUID_2 = '71577e83-5998-4045-81e5-bbddbdc76ade';
+
+      /** Mock GET /measurements from a mutable list of UUIDs. */
+      function mockMeasurements(initial: string[] = []): { uuids: string[] } {
+        const state = { uuids: [...initial] };
+        server.use(
+          http.get('http://127.0.0.1:4735/measurements', () =>
+            HttpResponse.json(Object.fromEntries(
+              state.uuids.map((uuid, i) => [String(i + 1), { uuid, title: `m${i + 1}` }])
+            )))
+        );
+        return state;
+      }
+
+      it('should import a frequency response file by path and return its UUID', async () => {
+        const blocking = mockBlocking(false);
+        const measurements = mockMeasurements(['existing-uuid']);
+        let body: unknown;
+        let blockingDuringRequest: boolean | undefined;
+        server.use(
+          http.post('http://127.0.0.1:4735/import/frequency-response', async ({ request }) => {
+            body = await request.json();
+            blockingDuringRequest = blocking.current();
+            measurements.uuids.push(UUID_1);
+            return HttpResponse.json({
+              message: `Import frequency response ID 6 completed, measurement UUID ${UUID_1}`
+            });
+          })
+        );
+        const client = new REWApiClient();
+        const result = await client.importFrequencyResponseFile('/data/left.txt');
+
+        expect(body).toEqual({ path: '/data/left.txt' });
+        expect(blockingDuringRequest).toBe(true);
+        expect(result.success).toBe(true);
+        expect(result.uuid).toBe(UUID_1);
+        expect(result.uuids).toEqual([UUID_1]);
+        expect(blocking.changes).toEqual([true, false]);
+      });
+
+      it('should report every measurement of a multi-channel file', async () => {
+        mockBlocking(true);
+        const measurements = mockMeasurements();
+        let body: unknown;
+        server.use(
+          http.post('http://127.0.0.1:4735/import/impulse-response', async ({ request }) => {
+            body = await request.json();
+            measurements.uuids.push(UUID_1, UUID_2);
+            // REW names only the first channel's measurement in its message.
+            return HttpResponse.json({
+              message: `Import impulse response ID 8 completed, measurement UUID ${UUID_1}`
+            });
+          })
+        );
+        const client = new REWApiClient();
+        const result = await client.importImpulseResponseFile('/data/stereo.wav');
+
+        expect(body).toEqual({ path: '/data/stereo.wav' });
+        expect(result.uuid).toBe(UUID_1);
+        expect(result.uuids).toEqual([UUID_1, UUID_2]);
+      });
+
+      it('should pass the channel selection for an impulse response file', async () => {
+        mockBlocking(true);
+        mockMeasurements();
+        let body: unknown;
+        server.use(
+          http.post('http://127.0.0.1:4735/import/impulse-response', async ({ request }) => {
+            body = await request.json();
+            return HttpResponse.json({ message: `Import impulse response ID 9 completed, measurement UUID ${UUID_2}` });
+          })
+        );
+        const client = new REWApiClient();
+        const result = await client.importImpulseResponseFile('/data/stereo.wav', '2');
+        expect(body).toEqual({ path: '/data/stereo.wav', channels: '2' });
+        // The list read found nothing new, so the UUID REW named is what is reported.
+        expect(result.uuids).toEqual([UUID_2]);
+      });
+
+      it("should fail with REW's message when the file cannot be found", async () => {
+        const blocking = mockBlocking(false);
+        mockMeasurements();
+        server.use(
+          http.post('http://127.0.0.1:4735/import/frequency-response', () =>
+            HttpResponse.json({ message: '/nonexistent/x.txt cannot be found' }, { status: 400 }))
+        );
+        const client = new REWApiClient();
+        const result = await client.importFrequencyResponseFile('/nonexistent/x.txt');
+        expect(result).toEqual({ success: false, message: '/nonexistent/x.txt cannot be found' });
+        expect(blocking.current()).toBe(false);
+      });
+
+      it('should throw NOT_FOUND when REW no longer has the import route', async () => {
+        mockBlocking(true);
+        mockMeasurements();
+        server.use(
+          http.post('http://127.0.0.1:4735/import/frequency-response', () =>
+            new HttpResponse('<html><body><h2>404 Not found</h2></body></html>', {
+              status: 404,
+              headers: { 'Content-Type': 'application/json' }
+            }))
+        );
+        const client = new REWApiClient();
+        await expect(client.importFrequencyResponseFile('/data/left.txt')).rejects.toMatchObject({
+          code: 'NOT_FOUND'
+        });
+      });
+
+      it('should not start an import when the measurement list cannot be read', async () => {
+        let posted = false;
+        server.use(
+          http.get('http://127.0.0.1:4735/measurements', () => new HttpResponse(null, { status: 500 })),
+          http.post('http://127.0.0.1:4735/import/frequency-response', () => {
+            posted = true;
+            return HttpResponse.json({ message: 'unexpected' });
+          })
+        );
+        const client = new REWApiClient();
+        await expect(client.importFrequencyResponseFile('/data/left.txt')).rejects.toBeInstanceOf(REWApiError);
+        expect(posted).toBe(false);
+      });
+
+      it('should accept an import REW has not finished, without inventing a UUID', async () => {
+        mockBlocking(true);
+        mockMeasurements();
+        server.use(
+          http.post('http://127.0.0.1:4735/import/frequency-response', () =>
+            HttpResponse.json({ message: 'Import frequency response ID 4 in progress' }, { status: 202 }))
+        );
+        const client = new REWApiClient();
+        const result = await client.importFrequencyResponseFile('/data/left.txt');
+        expect(result).toEqual({
+          success: true,
+          uuid: undefined,
+          uuids: [],
+          message: 'Import frequency response ID 4 in progress'
+        });
+      });
+
+      it('should send log-spaced frequency response data as Base64 with ppo', async () => {
+        mockBlocking(true);
+        mockMeasurements();
+        let body: Record<string, unknown> = {};
+        server.use(
+          http.post('http://127.0.0.1:4735/import/frequency-response-data', async ({ request }) => {
+            body = (await request.json()) as Record<string, unknown>;
+            return HttpResponse.json({
+              message: `Import frequency response data my import ID 1 completed, measurement UUID ${UUID_1}`
+            });
+          })
+        );
+        const client = new REWApiClient();
+        const result = await client.importFrequencyResponseData({
+          identifier: 'my import',
+          startFreq: 20,
+          ppo: 48,
+          magnitudes: [70.5, 71, 72.25],
+          phases: [0, -45, -90]
+        });
+
+        expect(result.uuid).toBe(UUID_1);
+        expect(body).toEqual({
+          identifier: 'my import',
+          isImpedance: false,
+          startFreq: 20,
+          ppo: 48,
+          magnitude: encodeREWFloatArray([70.5, 71, 72.25]),
+          phase: encodeREWFloatArray([0, -45, -90])
+        });
+      });
+
+      it('should send linearly spaced data with freqStep and no phase', async () => {
+        mockBlocking(true);
+        mockMeasurements();
+        let body: Record<string, unknown> = {};
+        server.use(
+          http.post('http://127.0.0.1:4735/import/frequency-response-data', async ({ request }) => {
+            body = (await request.json()) as Record<string, unknown>;
+            return HttpResponse.json({ message: `completed, measurement UUID ${UUID_1}` });
+          })
+        );
+        const client = new REWApiClient();
+        await client.importFrequencyResponseData({
+          identifier: 'linear',
+          startFreq: 10,
+          freqStep: 2.5,
+          magnitudes: [80, 81]
+        });
+        expect(body).toEqual({
+          identifier: 'linear',
+          isImpedance: false,
+          startFreq: 10,
+          freqStep: 2.5,
+          magnitude: encodeREWFloatArray([80, 81])
+        });
+      });
+
+      it('should send impulse response data with every field REW requires', async () => {
+        mockBlocking(true);
+        mockMeasurements();
+        let body: Record<string, unknown> = {};
+        server.use(
+          http.post('http://127.0.0.1:4735/import/impulse-response-data', async ({ request }) => {
+            body = (await request.json()) as Record<string, unknown>;
+            return HttpResponse.json({
+              message: `Import impulse response data ir ID 3 completed, measurement UUID ${UUID_1}`
+            });
+          })
+        );
+        const client = new REWApiClient();
+        const result = await client.importImpulseResponseData({
+          identifier: 'ir',
+          samples: [0, 1, 0.5, 0.25],
+          sampleRate: 48000
+        });
+
+        expect(result.uuid).toBe(UUID_1);
+        // REW rejects the request if startTime, sampleRate or data is missing.
+        expect(body).toEqual({
+          identifier: 'ir',
+          startTime: 0,
+          sampleRate: 48000,
+          splOffset: 0,
+          applyCal: false,
+          data: encodeREWFloatArray([0, 1, 0.5, 0.25])
+        });
+      });
+
+      it('should wait for an RTA import to add its measurements', async () => {
+        const measurements = mockMeasurements(['existing-uuid']);
+        let body: unknown;
+        server.use(
+          http.post('http://127.0.0.1:4735/import/rta-file', async ({ request }) => {
+            body = await request.json();
+            // REW answers at once; the measurements arrive a little later.
+            setTimeout(() => measurements.uuids.push(UUID_1), 100);
+            setTimeout(() => measurements.uuids.push(UUID_2), 400);
+            return HttpResponse.json({ message: 'Import RTA file started' });
+          })
+        );
+        const client = new REWApiClient();
+        const result = await client.importRTAFile('/data/noise.wav', { channel: 2, saveOption: 'Both' });
+
+        expect(body).toEqual({ path: '/data/noise.wav', channel: 2, saveOption: 'Both' });
+        expect(result.success).toBe(true);
+        // "Both" saves the current and the peak result, so two measurements are awaited.
+        expect(result.uuids).toEqual([UUID_1, UUID_2]);
+      });
+
+      it('should default an RTA import to channel 1 and the current result', async () => {
+        const measurements = mockMeasurements();
+        let body: unknown;
+        server.use(
+          http.post('http://127.0.0.1:4735/import/rta-file', async ({ request }) => {
+            body = await request.json();
+            measurements.uuids.push(UUID_1);
+            return HttpResponse.json({ message: 'Import RTA file started' });
+          })
+        );
+        const client = new REWApiClient();
+        const result = await client.importRTAFile('/data/noise.wav');
+        expect(body).toEqual({ path: '/data/noise.wav', channel: 1, saveOption: 'Current' });
+        expect(result.uuid).toBe(UUID_1);
+      });
+
+      it('should fail an RTA import that never produces a measurement', async () => {
+        mockMeasurements();
+        server.use(
+          // REW accepts a channel the file does not have, then saves nothing.
+          http.post('http://127.0.0.1:4735/import/rta-file', () =>
+            HttpResponse.json({ message: 'Import RTA file started' })),
+          http.get('http://127.0.0.1:4735/import/rta-file/progress', () => HttpResponse.json(0))
+        );
+        const client = new REWApiClient({ timeout: 600 });
+        const result = await client.importRTAFile('/data/noise.wav', { channel: 5 });
+        expect(result.success).toBe(false);
+        expect(result.message).toContain('no measurement appeared within 0.6 s (import progress 0%)');
+      });
+
+      it('should set the sweep stimulus as a bare path, then import the response', async () => {
+        mockBlocking(true);
+        const measurements = mockMeasurements();
+        const calls: Array<[string, unknown]> = [];
+        server.use(
+          http.post('http://127.0.0.1:4735/import/sweep-recordings/stimulus', async ({ request }) => {
+            calls.push(['stimulus', await request.json()]);
+            return HttpResponse.json({ message: 'Stimulus set' });
+          }),
+          http.post('http://127.0.0.1:4735/import/sweep-recordings/response', async ({ request }) => {
+            calls.push(['response', await request.json()]);
+            measurements.uuids.push(UUID_1);
+            return HttpResponse.json({ message: 'Import sweep ID 10 completed' });
+          })
+        );
+        const client = new REWApiClient();
+        const result = await client.importSweepRecording('/data/stimulus.wav', '/data/recording.wav', '1');
+
+        expect(calls).toEqual([
+          ['stimulus', '/data/stimulus.wav'],
+          ['response', { path: '/data/recording.wav', channels: '1' }]
+        ]);
+        // The message names no UUID here, so the new measurement comes from the list.
+        expect(result).toMatchObject({ success: true, uuid: UUID_1, uuids: [UUID_1] });
+      });
+
+      it('should not import a response against a rejected stimulus', async () => {
+        let responsePosted = false;
+        server.use(
+          http.post('http://127.0.0.1:4735/import/sweep-recordings/stimulus', () =>
+            HttpResponse.json(
+              { message: '/data/tone.wav could not be loaded as a sweep stimulus' },
+              { status: 400 }
+            )),
+          http.post('http://127.0.0.1:4735/import/sweep-recordings/response', () => {
+            responsePosted = true;
+            return HttpResponse.json({ message: 'unexpected' });
+          })
+        );
+        const client = new REWApiClient();
+        const result = await client.importSweepRecording('/data/tone.wav', '/data/recording.wav');
+        expect(result).toEqual({
+          success: false,
+          message: '/data/tone.wav could not be loaded as a sweep stimulus'
+        });
+        expect(responsePosted).toBe(false);
+      });
+    });
   });
 });

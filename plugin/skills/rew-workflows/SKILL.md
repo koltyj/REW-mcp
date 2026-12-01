@@ -49,7 +49,7 @@ The REW MCP server exposes tools across six categories. Each tool follows an act
 - **`rew_ingest_measurement`** -- Parse REW text export (frequency response or impulse response) into internal store. Requires `speaker_id` (L/R/Sub/etc.) and `condition` metadata.
 - **`rew_api_get_measurement`** -- Fetch a measurement from REW by UUID (not index -- indices shift).
 - **`rew_api_list_measurements`** -- List all measurements in the connected REW instance.
-- **`rew_api_import`** -- Import measurement data into REW. Actions: `frequency_response_file`, `frequency_response_data`, `impulse_response_file`, `impulse_response_data`, `rta_file`, `sweep_recording`.
+- **`rew_api_import`** -- Import measurement data into REW and get back the UUID(s) of the measurement(s) it created. Actions: `frequency_response_file`, `frequency_response_data` (frequencies must be evenly spaced: a constant Hz step or a whole number of points per octave), `impulse_response_file` (one measurement per channel unless `channels` is given), `impulse_response_data`, `rta_file` (`channel`, `save_option`), `sweep_recording` (needs `stimulus_path`, the sweep file REW generated, plus `file_path`, the recorded response). File paths must be absolute.
 
 ### GLM Integration
 

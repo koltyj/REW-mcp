@@ -424,10 +424,16 @@ To import data into REW (rather than into the MCP server's store):
 ```
 rew_api_import({
   action: "frequency_response_data",
-  data: "<frequency response data>",
-  name: "Imported measurement"
+  name: "Imported measurement",
+  data: {
+    frequencies: [20, 21.19, 22.45, ...],   // evenly spaced: constant Hz step, or N points per octave
+    magnitudes: [72.1, 72.4, 72.9, ...],    // dB SPL, one per frequency
+    phases: [-12.0, -13.1, -14.3, ...]      // optional, degrees
+  }
 })
 ```
+
+Returns the `uuid` of the measurement REW created (`uuids` when a multi-channel file created several). Data that is not evenly spaced is rejected before it reaches REW; save it as a text file and use `action: "frequency_response_file"` with an absolute `file_path` instead.
 
 ## Error Recovery Patterns
 

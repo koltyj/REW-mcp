@@ -5,7 +5,7 @@
  * Reference: https://www.roomeqwizard.com/help/help_en-GB/html/api.html
  */
 
-import { decodeREWFloatArray } from './base64-decoder.js';
+import { decodeREWFloatArray, encodeREWFloatArray } from './base64-decoder.js';
 import type { FrequencyResponseData, ImpulseResponseData, GroupDelayData, DistortionData, WaterfallData } from '../types/index.js';
 import { REWApiError } from './rew-api-error.js';
 import {
@@ -133,6 +133,17 @@ export interface MeasurementData {
     start_time?: string;
     notes?: string;
   };
+}
+
+/** What an import created, and what REW said about it. */
+export interface ImportResult {
+  success: boolean;
+  /** The first measurement the import created. */
+  uuid?: string;
+  /** Every measurement the import created; a multi-channel file yields one per channel. */
+  uuids?: string[];
+  /** REW's own status or error text. */
+  message?: string;
 }
 
 export interface FrequencyResponseOptions {
@@ -2241,79 +2252,212 @@ export class REWApiClient {
   // IMPORT ENDPOINTS (P2)
   // ============================================================
 
+  /** UUIDs of the measurements loaded in REW, to tell which ones an import adds. */
+  private async measurementUuids(): Promise<Set<string>> {
+    const measurements = await this.listMeasurements({ requireVerifiedIds: true });
+    return new Set(measurements.map((m) => m.uuid));
+  }
+
   /**
-   * Import frequency response from a file path
+   * Measurements that have appeared since `before` was taken. By the time this
+   * is called the import has already been accepted, so a failed list read
+   * yields no UUIDs rather than turning the import into an error.
    */
-  async importFrequencyResponseFile(filePath: string): Promise<{ success: boolean; uuid?: string }> {
-    const response = await this.request('POST', '/import/frequency-response-file', { filePath });
-    const data = response.data as Record<string, unknown> | undefined;
+  private async measurementsCreatedSince(before: Set<string>): Promise<string[]> {
+    try {
+      return [...await this.measurementUuids()].filter((uuid) => !before.has(uuid));
+    } catch {
+      return [];
+    }
+  }
+
+  /**
+   * Classify the answer to an import request. REW rejects a request it cannot
+   * act on (missing file, missing field) with 400 and a message, which is
+   * returned as a failed result; any other failure is thrown.
+   */
+  private importRejection(response: REWApiResponse, path: string): ImportResult | undefined {
+    if (response.status === 200 || response.status === 202) {
+      return undefined;
+    }
+    if (response.status !== 400) {
+      this.handleResponseError(response, `Import endpoint ${path}`);
+    }
     return {
-      success: response.status === 200 || response.status === 201,
-      uuid: data?.uuid as string | undefined,
+      success: false,
+      message: responseMessage(response) ?? 'REW rejected the import request'
     };
   }
 
   /**
-   * Import frequency response from inline data
+   * POST an import and report the measurements it created.
+   *
+   * The request runs in blocking mode, where REW answers once the import has
+   * finished with "... completed, measurement UUID <uuid>". That names only
+   * the first measurement of a multi-channel file, so the measurement list is
+   * compared before and after to find them all.
+   */
+  private async runImport(path: string, body: unknown): Promise<ImportResult> {
+    const before = await this.measurementUuids();
+    const response = await this.withBlockingMode(() => this.request('POST', path, body));
+    const rejected = this.importRejection(response, path);
+    if (rejected) {
+      return rejected;
+    }
+
+    const message = responseMessage(response);
+    const named = /measurement UUID ([0-9a-f-]{36})/i.exec(message ?? '')?.[1];
+    const created = await this.measurementsCreatedSince(before);
+    const uuids = named !== undefined && !created.includes(named) ? [named, ...created] : created;
+    return { success: true, uuid: named ?? uuids[0], uuids, message };
+  }
+
+  /**
+   * Import a text frequency response file.
+   * POST /import/frequency-response with a FilePath body ({ path }).
+   */
+  async importFrequencyResponseFile(filePath: string): Promise<ImportResult> {
+    return this.runImport('/import/frequency-response', { path: filePath });
+  }
+
+  /**
+   * Import frequency response data as a new measurement named `identifier`.
+   *
+   * REW takes evenly spaced points, not a frequency per point: a start
+   * frequency plus either points per octave (log spacing) or a step in Hz
+   * (linear spacing). Magnitudes are dB SPL (ohms when `isImpedance`), phases
+   * degrees; both are sent as Base64 big-endian float32 arrays.
    */
   async importFrequencyResponseData(data: {
-    frequencies: number[];
+    identifier: string;
+    startFreq: number;
+    /** Points per octave for log-spaced data. Give this or `freqStep`. */
+    ppo?: number;
+    /** Step in Hz for linearly spaced data. */
+    freqStep?: number;
     magnitudes: number[];
     phases?: number[];
-  }): Promise<{ success: boolean; uuid?: string }> {
-    const response = await this.request('POST', '/import/frequency-response-data', data);
-    const respData = response.data as Record<string, unknown> | undefined;
-    return {
-      success: response.status === 200 || response.status === 201,
-      uuid: respData?.uuid as string | undefined,
-    };
+    isImpedance?: boolean;
+  }): Promise<ImportResult> {
+    return this.runImport('/import/frequency-response-data', {
+      identifier: data.identifier,
+      isImpedance: data.isImpedance ?? false,
+      startFreq: data.startFreq,
+      ...(data.ppo !== undefined ? { ppo: data.ppo } : { freqStep: data.freqStep }),
+      magnitude: encodeREWFloatArray(data.magnitudes),
+      ...(data.phases ? { phase: encodeREWFloatArray(data.phases) } : {})
+    });
   }
 
   /**
-   * Import impulse response from a file path
+   * Import an impulse response file (WAV and similar).
+   * POST /import/impulse-response with a FilePath body. `channels` picks
+   * channels numbered from 1 (e.g. "1, 3" or "2-4"); every channel is loaded
+   * when it is omitted, each as its own measurement.
    */
-  async importImpulseResponseFile(filePath: string): Promise<{ success: boolean; uuid?: string }> {
-    const response = await this.request('POST', '/import/impulse-response-file', { filePath });
-    const data = response.data as Record<string, unknown> | undefined;
-    return {
-      success: response.status === 200 || response.status === 201,
-      uuid: data?.uuid as string | undefined,
-    };
+  async importImpulseResponseFile(filePath: string, channels?: string): Promise<ImportResult> {
+    return this.runImport(
+      '/import/impulse-response',
+      channels ? { path: filePath, channels } : { path: filePath }
+    );
   }
 
   /**
-   * Import impulse response from inline data
+   * Import impulse response samples as a new measurement named `identifier`.
+   * REW requires every field of ImpulseResponseData, so the optional ones
+   * default to an unshifted, uncalibrated response.
    */
   async importImpulseResponseData(data: {
+    identifier: string;
     samples: number[];
     sampleRate: number;
-  }): Promise<{ success: boolean; uuid?: string }> {
-    const response = await this.request('POST', '/import/impulse-response-data', data);
-    const respData = response.data as Record<string, unknown> | undefined;
+    /** Time of the first sample in seconds (default 0). */
+    startTime?: number;
+    /** dB to add to the data to obtain SPL (default 0). */
+    splOffset?: number;
+    /** Apply the calibration files of the current measurement input (default false). */
+    applyCal?: boolean;
+  }): Promise<ImportResult> {
+    return this.runImport('/import/impulse-response-data', {
+      identifier: data.identifier,
+      startTime: data.startTime ?? 0,
+      sampleRate: data.sampleRate,
+      splOffset: data.splOffset ?? 0,
+      applyCal: data.applyCal ?? false,
+      data: encodeREWFloatArray(data.samples)
+    });
+  }
+
+  /**
+   * Run an audio file through the RTA and save the result as measurement(s).
+   * POST /import/rta-file with an RTAFilePath body; REW requires the channel
+   * (numbered from 1) and what to save: the current result, the peak, or both.
+   *
+   * REW answers "started" at once, even in blocking mode, and adds the
+   * measurement(s) when it has worked through the file, so this waits for
+   * them to appear, for up to the client timeout.
+   */
+  async importRTAFile(
+    filePath: string,
+    options?: { channel?: number; saveOption?: 'Current' | 'Peak' | 'Both' }
+  ): Promise<ImportResult> {
+    const path = '/import/rta-file';
+    const saveOption = options?.saveOption ?? 'Current';
+    const before = await this.measurementUuids();
+    const response = await this.request('POST', path, {
+      path: filePath,
+      channel: options?.channel ?? 1,
+      saveOption
+    });
+    const rejected = this.importRejection(response, path);
+    if (rejected) {
+      return rejected;
+    }
+
+    const expected = saveOption === 'Both' ? 2 : 1;
+    const deadline = Date.now() + this.config.timeout;
+    let uuids: string[] = [];
+    while (uuids.length < expected && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      uuids = await this.measurementsCreatedSince(before);
+    }
+    if (uuids.length > 0) {
+      return { success: true, uuid: uuids[0], uuids, message: responseMessage(response) };
+    }
+
+    const progress = await this.request('GET', `${path}/progress`);
+    const percent = typeof progress.data === 'number' ? ` (import progress ${progress.data}%)` : '';
     return {
-      success: response.status === 200 || response.status === 201,
-      uuid: respData?.uuid as string | undefined,
+      success: false,
+      message: `REW accepted the file but no measurement appeared within ${this.config.timeout / 1000} s${percent}. ` +
+        'Check that the channel exists in the file; a long file may still be processing.'
     };
   }
 
   /**
-   * Import RTA capture from a file path
+   * Import a sweep recording made outside REW.
+   *
+   * Two steps: the stimulus (the sweep file REW generated, sent as a bare
+   * path string) and then the recorded response (a FilePath body), which
+   * creates one measurement per channel loaded.
    */
-  async importRTAFile(filePath: string): Promise<{ success: boolean }> {
-    const response = await this.request('POST', '/import/rta-file', { filePath });
-    return { success: response.status === 200 || response.status === 201 };
-  }
-
-  /**
-   * Import sweep recording from a file path
-   */
-  async importSweepRecording(filePath: string): Promise<{ success: boolean; uuid?: string }> {
-    const response = await this.request('POST', '/import/sweep-recording', { filePath });
-    const data = response.data as Record<string, unknown> | undefined;
-    return {
-      success: response.status === 200 || response.status === 201,
-      uuid: data?.uuid as string | undefined,
-    };
+  async importSweepRecording(
+    stimulusPath: string,
+    responsePath: string,
+    channels?: string
+  ): Promise<ImportResult> {
+    const stimulusEndpoint = '/import/sweep-recordings/stimulus';
+    const stimulus = await this.request('POST', stimulusEndpoint, stimulusPath);
+    // REW remembers the stimulus path even when it rejects the file, and a
+    // response imported against a rejected stimulus fails inside REW, so stop here.
+    const rejected = this.importRejection(stimulus, stimulusEndpoint);
+    if (rejected) {
+      return rejected;
+    }
+    return this.runImport(
+      '/import/sweep-recordings/response',
+      channels ? { path: responsePath, channels } : { path: responsePath }
+    );
   }
 
   // ============================================================

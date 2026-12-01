@@ -186,7 +186,7 @@ export function registerTools(server: Server): void {
         {
           name: 'rew_api_import',
           title: 'Import Measurements',
-          description: 'Import measurement data into REW via API. Actions: frequency_response_file, frequency_response_data, impulse_response_file, impulse_response_data, rta_file, sweep_recording.',
+          description: 'Import measurement data into REW via API and get back the UUID(s) of the measurement(s) created. Actions: frequency_response_file (text file), frequency_response_data (evenly spaced frequencies with magnitudes in dB SPL and optional phases), impulse_response_file (one measurement per channel unless channels is given), impulse_response_data (samples + sample_rate), rta_file (audio file through the RTA; channel and save_option Current/Peak/Both), sweep_recording (stimulus_path = the sweep file REW generated, file_path = the recorded response). File paths must be absolute and readable by REW. name sets the measurement name for the data actions.',
           inputSchema: zodToJsonSchema(ApiImportInputSchema)
         },
         {

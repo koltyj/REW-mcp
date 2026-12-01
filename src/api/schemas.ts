@@ -296,7 +296,7 @@ export interface REWClientLike {
   getRTACommands?(): Promise<string[]>;
   executeRTACommand?(command: string): Promise<{ success: boolean; status: number }>;
   importFrequencyResponseFile?(filePath: string): Promise<{ success: boolean; uuid?: string }>;
-  importImpulseResponseFile?(filePath: string): Promise<{ success: boolean; uuid?: string }>;
+  importImpulseResponseFile?(filePath: string, channels?: string): Promise<{ success: boolean; uuid?: string }>;
 }
 
 // Group delay data schema
