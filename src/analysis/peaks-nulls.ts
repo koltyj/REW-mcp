@@ -4,7 +4,8 @@
  * Detects peaks (local maxima) and nulls (local minima) in frequency response data.
  */
 
-import type { DetectedPeak, DetectedNull, FrequencyResponseData, Severity } from '../types/index.js';
+import { bandStats } from './frequency-bands.js';
+import type { QuickStats, DetectedPeak, DetectedNull, FrequencyResponseData, Severity } from '../types/index.js';
 
 /**
  * Calculate local average SPL around a frequency
@@ -199,44 +200,19 @@ export function detectNulls(
 /**
  * Calculate quick statistics for frequency bands
  */
-export function calculateQuickStats(fr: FrequencyResponseData): {
-  bass_avg_db: number;
-  midrange_avg_db: number;
-  treble_avg_db: number;
-  variance_20_200hz_db: number;
-  variance_200_2000hz_db: number;
-  variance_2000_20000hz_db: number;
-} {
-  const { frequencies_hz, spl_db } = fr;
-  
-  const calculateBandStats = (minFreq: number, maxFreq: number) => {
-    const values: number[] = [];
-    for (let i = 0; i < frequencies_hz.length; i++) {
-      if (frequencies_hz[i] >= minFreq && frequencies_hz[i] <= maxFreq) {
-        values.push(spl_db[i]);
-      }
-    }
-    
-    if (values.length === 0) return { avg: 0, range_db: 0 };
-    
-    const avg = values.reduce((a, b) => a + b, 0) / values.length;
-    const maxVal = Math.max(...values);
-    const minVal = Math.min(...values);
-    const range_db = maxVal - minVal;
-    
-    return { avg, range_db };
-  };
-  
-  const bass = calculateBandStats(20, 200);
-  const midrange = calculateBandStats(200, 2000);
-  const treble = calculateBandStats(2000, 20000);
-  
+export function calculateQuickStats(fr: FrequencyResponseData): QuickStats {
+  const bass = bandStats(fr, 20, 200);
+  const midrange = bandStats(fr, 200, 2000);
+  const treble = bandStats(fr, 2000, 20000);
   return {
-    bass_avg_db: bass.avg,
-    midrange_avg_db: midrange.avg,
-    treble_avg_db: treble.avg,
-    variance_20_200hz_db: bass.range_db,
-    variance_200_2000hz_db: midrange.range_db,
-    variance_2000_20000hz_db: treble.range_db
+    bass_avg_db: bass.average,
+    midrange_avg_db: midrange.average,
+    treble_avg_db: treble.average,
+    peak_to_peak_20_200hz_db: bass.peakToPeak,
+    peak_to_peak_200_2000hz_db: midrange.peakToPeak,
+    peak_to_peak_2000_20000hz_db: treble.peakToPeak,
+    variance_20_200hz_db: bass.peakToPeak,
+    variance_200_2000hz_db: midrange.peakToPeak,
+    variance_2000_20000hz_db: treble.peakToPeak
   };
 }

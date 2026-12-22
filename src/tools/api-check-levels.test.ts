@@ -27,6 +27,7 @@ describe('executeApiCheckLevels', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    mockClient.stopInputLevelMonitoring.mockResolvedValue(true);
   });
 
   describe('Connection handling', () => {
@@ -384,6 +385,25 @@ describe('executeApiCheckLevels', () => {
       mockGetActiveApiClient.mockReturnValue(mockClient as any);
       mockClient.startInputLevelMonitoring.mockResolvedValue(true);
       mockClient.stopInputLevelMonitoring.mockResolvedValue(true);
+    });
+
+    it.each([
+      { unit: 'dBV', rms_levels: [-12], peak_levels: [-5] },
+      { unit: 'dBFS', rms_levels: [], peak_levels: [] },
+      { unit: 'dBFS', rms_levels: [-12], peak_levels: [-10, -9] },
+      { unit: 'dBFS', rms_levels: [NaN], peak_levels: [-2] }
+    ])('refuses to give gain advice from unusable input levels %j', async levels => {
+      mockClient.getInputLevels.mockResolvedValue(levels);
+      const result = await executeApiCheckLevels({});
+      expect(result.status).toBe('error');
+      expect(result.data).toBeUndefined();
+      expect(mockClient.stopInputLevelMonitoring).toHaveBeenCalled();
+    });
+
+    it('does not use cached levels when monitoring failed to start', async () => {
+      mockClient.startInputLevelMonitoring.mockResolvedValue(false);
+      expect((await executeApiCheckLevels({})).status).toBe('error');
+      expect(mockClient.getInputLevels).not.toHaveBeenCalled();
     });
 
     it('should return api_error when getInputLevels returns null', async () => {

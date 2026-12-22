@@ -7,13 +7,15 @@
  */
 
 import { z } from 'zod';
+import { CaptureContextSchema } from '../store/metadata.js';
 import { measurementStore } from '../store/measurement.js';
 import { averageMeasurements, AveragingMethod } from '../analysis/averaging.js';
 import { calculateQuickStats } from '../analysis/peaks-nulls.js';
-import type { StoredMeasurement, ToolResponse, FrequencyResponseData } from '../types/index.js';
+import type { StoredMeasurement, ToolResponse, FrequencyResponseData, QuickStats } from '../types/index.js';
 
 // Input schema
 export const AveragingInputSchema = z.object({
+  project_id: CaptureContextSchema.shape.project_id,
   measurement_ids: z.array(z.string()).min(2).max(16)
     .describe('IDs of measurements to average (2-16 measurements)'),
   method: z.enum(['rms', 'db', 'vector', 'rms_phase', 'db_phase']).default('rms')
@@ -42,14 +44,7 @@ export interface AveragingToolResult {
   frequency_range_hz: [number, number];
   spl_alignment_applied: boolean;
   alignment_offsets_db: number[];
-  quick_stats: {
-    bass_avg_db: number;
-    midrange_avg_db: number;
-    treble_avg_db: number;
-    variance_20_200hz_db: number;
-    variance_200_2000hz_db: number;
-    variance_2000_20000hz_db: number;
-  };
+  quick_stats: QuickStats;
   source_measurements: Array<{
     id: string;
     speaker_id: string;
@@ -71,7 +66,7 @@ export async function executeAveraging(input: AveragingInput): Promise<ToolRespo
     const missingIds: string[] = [];
 
     for (const id of validated.measurement_ids) {
-      const measurement = measurementStore.get(id);
+      const measurement = measurementStore.get(id, validated.project_id);
       if (measurement) {
         measurements.push(measurement);
       } else {
@@ -95,6 +90,10 @@ export async function executeAveraging(input: AveragingInput): Promise<ToolRespo
         message: 'At least 2 measurements are required for averaging',
         suggestion: 'Provide at least 2 measurement IDs'
       };
+    }
+
+    if (new Set(measurements.map(m => m.metadata.project_id)).size > 1) {
+      return { status: 'error', error_type: 'validation_error', message: 'Choose measurements from one project.' };
     }
 
     // Extract frequency responses
@@ -135,6 +134,7 @@ export async function executeAveraging(input: AveragingInput): Promise<ToolRespo
       const storedMeasurement: StoredMeasurement = {
         id: averaged_measurement_id,
         metadata: {
+          project_id: measurements[0].metadata.project_id,
           speaker_id: metadata.speaker_id,
           condition: metadata.condition,
           notes: metadata.notes || `Averaged from ${measurements.length} measurements using ${validated.method} method`

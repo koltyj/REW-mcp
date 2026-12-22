@@ -1,6 +1,12 @@
 # Tool: rew_analyze_room_modes
 
-Detects peaks, nulls, and correlates them with theoretical room modes.
+Detects peaks and nulls and compares the peaks with theoretical room modes.
+
+## Room dimensions
+
+Use metres in `rew_analyze_room_modes.room_dimensions_m`. The unified `rew_analyze_room` and `rew_optimize_room` tools accept `room_dimensions` in feet and convert each dimension to metres for calculations. Listening position guidance stays in feet. Each tool accepts an optional `project_id` to check capture ownership.
+
+For a room measuring 15 × 12 × 8 feet, pass 4.572 × 3.6576 × 2.4384 metres to this tool. The first length mode is 37.51 Hz at 343 m/s. A measured peak near this frequency is consistent with the prediction. A frequency match alone cannot establish its cause.
 
 ## MCP Tool Definition
 
@@ -15,6 +21,7 @@ Detects peaks, nulls, and correlates them with theoretical room modes.
   "inputSchema": {
     "type": "object",
     "properties": {
+      "project_id": { "type": "string", "minLength": 1 },
       "measurement_id": {
         "type": "string",
         "minLength": 1,

@@ -6,6 +6,8 @@
  */
 
 import { z } from 'zod';
+import { currentPlayback, startPlayback, stopPlayback, unconfirmedStop } from './playback.js';
+import { delay, readLevel } from './measurement-run.js';
 import { getActiveApiClient } from './api-connect.js';
 import { REWApiError } from '../api/rew-api-error.js';
 import type { ToolResponse } from '../types/index.js';
@@ -59,12 +61,18 @@ export interface ApiCalibrateSPLResult {
   };
 }
 
+function usableReading(levels: { spl?: number; splWeighting?: string; filter?: string }, config: ApiCalibrateSPLInput): boolean {
+  return Number.isFinite(levels?.spl) && levels.spl! >= MIN_PLAUSIBLE_SPL_DB &&
+    levels.spl! <= config.target_spl + 5 && levels.splWeighting === config.weighting && levels.filter === 'Slow';
+}
+
 /**
  * Execute API calibrate SPL tool
  */
-export async function executeApiCalibrateSPL(input: ApiCalibrateSPLInput): Promise<ToolResponse<ApiCalibrateSPLResult>> {
+export async function executeApiCalibrateSPL(input: ApiCalibrateSPLInput, signal?: AbortSignal): Promise<ToolResponse<ApiCalibrateSPLResult>> {
   try {
-    const validated = ApiCalibrateSPLInputSchema.parse(input);
+    const previous = currentPlayback()?.calibration;
+    const validated = ApiCalibrateSPLInputSchema.parse(input.action === 'start' ? input : { ...previous, ...input });
     const client = getActiveApiClient();
 
     if (!client) {
@@ -76,95 +84,79 @@ export async function executeApiCalibrateSPL(input: ApiCalibrateSPLInput): Promi
       };
     }
 
+    if (currentPlayback() && (client.endpoint !== currentPlayback()?.client.endpoint ||
+        validated.action === 'start' || !previous || validated.meter_id !== previous.meter_id)) {
+      return { status: 'error', error_type: 'busy', message: 'Finish playback on the original REW connection and meter first.' };
+    }
+
     switch (validated.action) {
       case 'start': {
-        // Step 1: Configure generator for pink noise at -20 dBFS
-        const signalSet = await client.setGeneratorSignal('pinknoise');
-        if (!signalSet) {
-          return {
-            status: 'error',
-            error_type: 'api_error',
-            message: 'Failed to set generator signal to Pink noise',
-            suggestion: 'Check REW signal generator is available'
-          };
+        signal?.throwIfAborted();
+        if (!await client.executeGeneratorCommand('Stop')) {
+          return { status: 'error', error_type: 'api_error', message: unconfirmedStop };
         }
-
-        const levelSet = await client.setGeneratorLevel(-20, 'dBFS');
-        if (!levelSet) {
-          return {
-            status: 'error',
-            error_type: 'api_error',
-            message: 'Failed to set generator level',
-            suggestion: 'Check REW signal generator is available'
-          };
+        const level = Math.min(-20, readLevel(await client.getGeneratorLevel()));
+        if (!await client.setGeneratorSignal('pinknoise') || await client.getGeneratorSignal() !== 'pinknoise') {
+          return { status: 'error', error_type: 'api_error', message: 'Failed to set generator signal to pink noise' };
         }
-
-        // Step 2: Start generator
-        const generatorStarted = await client.executeGeneratorCommand('Play');
-        if (!generatorStarted) {
-          return {
-            status: 'error',
-            error_type: 'api_error',
-            message: 'Failed to start generator',
-            suggestion: 'Check REW signal generator is available'
-          };
+        if (!await client.setGeneratorLevel(level, 'dBFS') || readLevel(await client.getGeneratorLevel()) > level) {
+          return { status: 'error', error_type: 'api_error', message: 'Failed to set generator level' };
         }
-
-        // Step 3: Wait 2 seconds for stabilization
-        await new Promise(resolve => setTimeout(resolve, 2000));
-
-        // Step 4: Configure SPL meter
-        const meterConfigured = await client.setSPLMeterConfig(validated.meter_id, {
-          weighting: validated.weighting,
-          filter: 'Slow'
-        });
-        if (!meterConfigured) {
-          // Stop generator on failure
-          await client.executeGeneratorCommand('Stop');
-          return {
-            status: 'error',
-            error_type: 'api_error',
-            message: 'Failed to configure SPL meter',
-            suggestion: 'Check REW SPL meter is available'
-          };
+        const id = validated.meter_id;
+        if (!await client.setSPLMeterConfig(id, { weighting: validated.weighting, filter: 'Slow' })) {
+          return { status: 'error', error_type: 'api_error', message: 'Failed to configure SPL meter' };
         }
-
-        // Step 5: Start SPL meter
-        const meterStarted = await client.executeSPLMeterCommand(validated.meter_id, 'Start');
-        if (!meterStarted) {
-          // Stop generator on failure
-          await client.executeGeneratorCommand('Stop');
-          return {
-            status: 'error',
-            error_type: 'api_error',
-            message: 'Failed to start SPL meter',
-            suggestion: 'Check REW SPL meter is available'
-          };
-        }
-
-        // Step 6: Wait 1 second for meter averaging
-        await new Promise(resolve => setTimeout(resolve, 1000));
-
-        return {
-          status: 'success',
-          data: {
-            action: 'start',
-            success: true,
-            message: `Calibration started. Pink noise playing, SPL meter reading with ${validated.weighting}-weighting. Wait a few seconds, then use action: check.`,
-            calibration_status: {
-              target_spl: validated.target_spl,
-              within_tolerance: false,
-              tolerance_db: validated.tolerance_db,
-              weighting: validated.weighting
-            }
+        signal?.throwIfAborted();
+        try {
+          if (!await client.executeSPLMeterCommand(id, 'Start')) throw new Error('Failed to start SPL meter');
+          await delay(1000, signal);
+          const before = await client.getSPLMeterLevels(id);
+          if (!usableReading(before, validated)) throw new Error('Check the SPL meter and its weighting before playing noise.');
+          if (!await startPlayback(client, signal, validated)) throw new Error('Failed to start generator');
+          await delay(2000, signal);
+          const after = await client.getSPLMeterLevels(id);
+          signal?.throwIfAborted();
+          if (!usableReading(after, validated) ||
+              (before.elapsedTime !== undefined && !(Number(after.elapsedTime) > before.elapsedTime))) {
+            throw new Error('No fresh SPL reading during playback.');
           }
-        };
+          const playback = currentPlayback();
+          if (!playback) throw new Error('Playback ended.');
+          playback.lastMeterTime = after.elapsedTime;
+          return {
+            status: 'success',
+            data: {
+              action: 'start', success: true,
+              message: 'Calibration started. Pink noise stops automatically after 60 seconds. Use check or stop.',
+              calibration_status: {
+                current_spl: after.spl,
+                target_spl: validated.target_spl,
+                within_tolerance: false,
+                tolerance_db: validated.tolerance_db,
+                weighting: validated.weighting
+              }
+            }
+          };
+        } catch (error) {
+          const stopped = await stopPlayback(client, id).catch(() => false);
+          return { status: 'error', error_type: 'api_error',
+            message: [error instanceof Error ? error.message : 'Calibration interrupted.', stopped ? '' : unconfirmedStop].join(' ').trim() };
+        }
       }
 
       case 'check': {
         // Step 1: Read SPL meter
         const levels = await client.getSPLMeterLevels(validated.meter_id);
 
+        signal?.throwIfAborted();
+        if (previous) {
+          const playback = currentPlayback();
+          if (!playback || !usableReading(levels, validated) ||
+              (playback.lastMeterTime !== undefined && !(Number(levels.elapsedTime) > playback.lastMeterTime))) {
+            throw new Error('No fresh SPL reading. Do not change your monitor volume.');
+          }
+          playback.lastMeterTime = levels.elapsedTime;
+        }
         if (!levels) {
           return {
             status: 'success',
@@ -243,14 +235,7 @@ export async function executeApiCalibrateSPL(input: ApiCalibrateSPLInput): Promi
       }
 
       case 'stop': {
-        // Step 1: Stop generator
-        const generatorStopped = await client.executeGeneratorCommand('Stop');
-
-        // Step 2: Stop SPL meter
-        const meterStopped = await client.executeSPLMeterCommand(validated.meter_id, 'Stop');
-
-        const success = generatorStopped && meterStopped;
-
+        const success = await stopPlayback(client, validated.meter_id);
         return {
           status: 'success',
           data: {
@@ -258,7 +243,7 @@ export async function executeApiCalibrateSPL(input: ApiCalibrateSPLInput): Promi
             success,
             message: success
               ? 'Calibration stopped. Generator and SPL meter stopped.'
-              : 'Calibration stopped with warnings (check generator and SPL meter state).',
+              : unconfirmedStop,
             calibration_status: {
               target_spl: validated.target_spl,
               within_tolerance: false,
@@ -279,6 +264,12 @@ export async function executeApiCalibrateSPL(input: ApiCalibrateSPLInput): Promi
     }
 
   } catch (error) {
+    const active = currentPlayback();
+    if (input.action === 'check' && active?.calibration) {
+      if (!await stopPlayback(active.client).catch(() => false)) {
+        return { status: 'error', error_type: 'api_error', message: unconfirmedStop };
+      }
+    }
     if (error instanceof z.ZodError) {
       return {
         status: 'error',

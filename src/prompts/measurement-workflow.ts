@@ -41,18 +41,10 @@ export function getMeasurementWorkflowMessages(
   // Validate session exists and get current state
   const session = getSession(args.session_id);
 
-  // Build session state summary for embedded resource
   const sessionSummary = {
-    session_id: session.session_id,
-    sequence_step: session.sequence_step,
+    ...session,
     measurements_completed: session.measurements.length,
-    measurements: session.measurements.map(m => ({
-      channel: m.channel,
-      name: m.name,
-      timestamp: new Date(m.timestamp).toISOString(),
-    })),
-    target_spl: session.target_spl,
-    notes: session.notes,
+    measurements: session.measurements.map(m => ({ ...m, timestamp: new Date(m.timestamp).toISOString() })),
   };
 
   const completedChannels = session.measurements.map(m => m.channel);

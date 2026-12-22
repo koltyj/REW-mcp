@@ -289,24 +289,10 @@ describe('analyzePostOnly - heuristic mode', () => {
     expect(result.glm_successes).toHaveLength(0);
   });
 
-  it('observes flat bass as likely GLM success', () => {
-    const post = createMockMeasurement({
-      quick_stats: {
-        bass_avg_db: 78,
-        midrange_avg_db: 77,
-        treble_avg_db: 75,
-        variance_20_200hz_db: 3, // Low variance
-        variance_200_2000hz_db: 3,
-        variance_2000_20000hz_db: 2
-      }
-    });
-
-    const result = analyzePostOnly(post);
-
-    const varianceObs = result.glm_observations.find(o =>
-      o.observation.includes('variance') || o.observation.includes('bass')
-    );
-    expect(varianceObs).toBeDefined();
+  it('reports the measured bass range without crediting GLM for the change', () => {
+    const post = createMockMeasurement({ frequency_response: createFrequencyResponseWithPeak(80, 100, 3) });
+    const summary = generateGLMSummary(analyzePostOnly(post));
+    expect(summary).toContain('peak-to-peak range in the measured bass response is 3.0 dB');
   });
 
   it('notes post-only mode limitation in observations', () => {
@@ -394,7 +380,7 @@ describe('detectOvercorrection', () => {
     const result = detectOvercorrection(post);
 
     expect(result.bass_flatness.detected).toBe(false);
-    expect(result.bass_flatness.variance_db).toBe(0);
+    expect(result.bass_flatness.peak_to_peak_db).toBeNull();
   });
 });
 
@@ -606,7 +592,7 @@ describe('generateGLMSummary', () => {
     expect(summary).toContain('4.5 dB');
   });
 
-  it('notes variance reduction when significant', () => {
+  it('notes a reduction in peak-to-peak range', () => {
     const result: GLMComparisonResult = {
       glm_successes: [],
       glm_persistent: [],
@@ -627,6 +613,6 @@ describe('generateGLMSummary', () => {
 
     const summary = generateGLMSummary(result);
 
-    expect(summary).toContain('variance reduction');
+    expect(summary).toContain('peak-to-peak bass range decreased');
   });
 });

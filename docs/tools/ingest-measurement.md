@@ -20,6 +20,7 @@ Parses and stores REW measurement data for subsequent analysis.
         "minLength": 1,
         "description": "The complete contents of a REW export file (text format)"
       },
+      "measurement_uuid": { "type": "string", "description": "Original REW UUID, if known" },
       "metadata": {
         "type": "object",
         "properties": {
@@ -32,6 +33,23 @@ Parses and stores REW measurement data for subsequent analysis.
             "type": "string",
             "pattern": "^[a-zA-Z0-9_]+$",
             "description": "Measurement condition label (e.g., 'pre_glm', 'post_glm', 'placement_A')"
+          },
+          "project_id": { "type": "string" },
+          "layout_id": { "type": "string" },
+          "room_revision": { "type": "string" },
+          "captured_at": { "type": "string", "format": "date-time" },
+          "settings": { "type": "object" },
+          "mic_pose": {
+            "type": "object",
+            "properties": {
+              "x_m": { "type": "number" },
+              "y_m": { "type": "number" },
+              "z_m": { "type": "number" },
+              "yaw_deg": { "type": "number" },
+              "pitch_deg": { "type": "number" },
+              "roll_deg": { "type": "number" }
+            },
+            "required": ["x_m", "y_m", "z_m"]
           },
           "mic_position_id": {
             "type": "string",
@@ -101,12 +119,12 @@ Parses and stores REW measurement data for subsequent analysis.
       "quick_stats": {
         "type": "object",
         "properties": {
-          "bass_avg_db": { "type": "number" },
-          "midrange_avg_db": { "type": "number" },
-          "treble_avg_db": { "type": "number" },
-          "variance_20_200hz_db": { "type": "number" },
-          "variance_200_2000hz_db": { "type": "number" },
-          "variance_2000_20000hz_db": { "type": "number" }
+          "bass_avg_db": { "type": ["number", "null"] },
+          "midrange_avg_db": { "type": ["number", "null"] },
+          "treble_avg_db": { "type": ["number", "null"] },
+          "peak_to_peak_20_200hz_db": { "type": ["number", "null"] },
+          "peak_to_peak_200_2000hz_db": { "type": ["number", "null"] },
+          "peak_to_peak_2000_20000hz_db": { "type": ["number", "null"] }
         }
       },
       "data_quality": {
@@ -165,6 +183,10 @@ The complete text content of a REW export file. Supported formats:
 
 See [file-formats.md](../file-formats.md) for detailed format specifications.
 
+### measurement_uuid
+
+Supply the source REW UUID if you know it. Use the returned `measurement_id` for every subsequent analysis.
+
 ### metadata
 
 User-provided context for the measurement:
@@ -174,6 +196,12 @@ User-provided context for the measurement:
 | `speaker_id` | Yes | Channel identifier | `"L"`, `"R"`, `"Sub"`, `"Combined"` |
 | `condition` | Yes | Measurement context | `"pre_glm"`, `"post_glm"`, `"placement_test_1"` |
 | `mic_position_id` | No | Listening position ID | `"main_listening_position"`, `"pos_A"` |
+| `project_id` | No | Project identifier | `"studio"` |
+| `room_revision` | No | Room revision | `"B"` |
+| `layout_id` | No | Speaker and listener layout | `"desk"` |
+| `mic_pose` | No | Coordinates in metres and optional yaw, pitch and roll in degrees | `{"x_m":1,"y_m":2,"z_m":1.2,"yaw_deg":90}` |
+| `captured_at` | No | Capture time with time zone | `"2026-12-21T01:00:00Z"` |
+| `settings` | No | Known measurement settings | `{"glm":false,"timing_reference":"acoustic"}` |
 | `notes` | No | Free-form notes | `"Speaker 50cm from rear wall"` |
 
 ## Output Specification
@@ -197,9 +225,9 @@ User-provided context for the measurement:
     "bass_avg_db": 78.2,
     "midrange_avg_db": 75.1,
     "treble_avg_db": 72.8,
-    "variance_20_200hz_db": 8.4,
-    "variance_200_2000hz_db": 3.2,
-    "variance_2000_20000hz_db": 2.1
+    "peak_to_peak_20_200hz_db": 8.4,
+    "peak_to_peak_200_2000hz_db": 3.2,
+    "peak_to_peak_2000_20000hz_db": 2.1
   },
   "data_quality": {
     "confidence": "high",
@@ -311,45 +339,13 @@ def validate_measurement(data: ParsedMeasurement) -> ValidationResult:
     )
 ```
 
-### Step 4: Calculate Quick Stats
+### Step 4. Calculate summary statistics
 
-```python
-def calculate_quick_stats(freq: list, spl: list) -> dict:
-    """Calculate summary statistics for the measurement."""
-    
-    # Define frequency bands
-    bands = {
-        'bass': (20, 200),
-        'midrange': (200, 2000),
-        'treble': (2000, 20000)
-    }
-    
-    stats = {}
-    for name, (low, high) in bands.items():
-        band_data = [(f, s) for f, s in zip(freq, spl) if low <= f <= high]
-        if band_data:
-            levels = [s for _, s in band_data]
-            stats[f'{name}_avg_db'] = sum(levels) / len(levels)
-    
-    # Calculate variance in key regions
-    for low, high in [(20, 200), (200, 2000), (2000, 20000)]:
-        band_data = [s for f, s in zip(freq, spl) if low <= f <= high]
-        if len(band_data) >= 2:
-            avg = sum(band_data) / len(band_data)
-            variance = sum((x - avg) ** 2 for x in band_data) / len(band_data)
-            stats[f'variance_{low}_{high}hz_db'] = variance ** 0.5
-    
-    return stats
-```
+For each band, the average is the arithmetic mean of the measured levels in dB. Peak-to-peak spread is the maximum level minus the minimum. Empty bands return `null` for both values. The spread needs at least two distinct frequencies. Legacy `variance_*` keys also report the peak-to-peak spread.
 
-### Step 5: Store Measurement
+### Step 5. Store the measurement
 
-Generate unique ID and store in measurement store with:
-- Parsed frequency/SPL/phase data
-- User-provided metadata
-- Parsed file metadata
-- Timestamp
-- Validation results
+Each import keeps the original export, the parsed responses, metadata, import timestamp and validation results in a [new local capture](../architecture.md). Save its `measurement_id` to reopen it after a restart.
 
 ## Usage Examples
 

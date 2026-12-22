@@ -130,7 +130,7 @@ rew_api_measurement_session({
 
 Returns `sequence_step: "left"`, `next_step: "right"`, and the measurement UUID in `measurements` array.
 
-On 403 error: REW Pro license required. Cannot proceed with automated measurements. Inform user and suggest manual measurement in REW.
+If REW returns a Pro licence error (HTTP 401), run the sweep manually. Cannot proceed with automated measurements. Inform user and suggest manual measurement in REW.
 
 ### Measure Right
 
@@ -181,14 +181,14 @@ If calling `measure` with a channel out of order (e.g., "right" before "left"), 
 
 ### Unified Analysis (primary path)
 
-After completing a measurement session, extract measurement IDs from the session state and run unified analysis:
+Use each saved measurement_id for analysis. The separate uuid identifies the live measurement in REW.
 
 ```
 rew_analyze_room({
-  measurement_id: "<left_uuid>",
-  left_measurement_id: "<left_uuid>",
-  right_measurement_id: "<right_uuid>",
-  sub_measurement_id: "<sub_uuid>",
+  measurement_id: "<left_capture_id>",
+  left_measurement_id: "<left_capture_id>",
+  right_measurement_id: "<right_capture_id>",
+  sub_measurement_id: "<sub_capture_id>",
   room_dimensions: { length: 12, width: 10, height: 8 }
 })
 ```
@@ -210,7 +210,7 @@ If the user has Genelec monitors with GLM calibration:
 
 ```
 rew_interpret_with_glm_context({
-  measurement_id: "<post_glm_uuid>",
+  measurement_id: "<post_glm_capture_id>",
   glm_version: "glm4"
 })
 ```
@@ -232,20 +232,20 @@ Use these only when investigating a specific issue identified by `analyze_room`:
 
 ```
 rew_analyze_room_modes({
-  measurement_id: "<uuid>",
+  measurement_id: "<capture_id>",
   room_dimensions: { length: 12, width: 10, height: 8 }
 })
 ```
 
 ```
 rew_analyze_decay({
-  measurement_id: "<uuid>"
+  measurement_id: "<capture_id>"
 })
 ```
 
 ```
 rew_analyze_impulse({
-  measurement_id: "<uuid>"
+  measurement_id: "<capture_id>"
 })
 ```
 
@@ -257,9 +257,9 @@ Before/after comparison (most common):
 
 ```
 rew_compare_measurements({
-  measurement_ids: ["<before_uuid>", "<after_uuid>"],
+  measurement_ids: ["<before_capture_id>", "<after_capture_id>"],
   comparison_type: "before_after",
-  reference_measurement_id: "<before_uuid>"
+  reference_measurement_id: "<before_capture_id>"
 })
 ```
 
@@ -267,7 +267,7 @@ L/R symmetry comparison:
 
 ```
 rew_compare_measurements({
-  measurement_ids: ["<left_uuid>", "<right_uuid>"],
+  measurement_ids: ["<left_capture_id>", "<right_capture_id>"],
   comparison_type: "lr_symmetry"
 })
 ```
@@ -276,9 +276,9 @@ With/without sub comparison:
 
 ```
 rew_compare_measurements({
-  measurement_ids: ["<mains_only_uuid>", "<mains_plus_sub_uuid>"],
+  measurement_ids: ["<mains_only_capture_id>", "<mains_plus_sub_capture_id>"],
   comparison_type: "with_without_sub",
-  reference_measurement_id: "<mains_only_uuid>"
+  reference_measurement_id: "<mains_only_capture_id>"
 })
 ```
 
@@ -286,7 +286,7 @@ Target curve comparison:
 
 ```
 rew_compare_to_target({
-  measurement_id: "<uuid>",
+  measurement_id: "<capture_id>",
   target_type: "rew_room_curve"
 })
 ```
@@ -298,10 +298,10 @@ rew_compare_to_target({
 ```
 rew_optimize_room({
   action: "get_recommendation",
-  measurement_id: "<current_uuid>",
-  left_measurement_id: "<left_uuid>",
-  right_measurement_id: "<right_uuid>",
-  sub_measurement_id: "<sub_uuid>",
+  measurement_id: "<current_capture_id>",
+  left_measurement_id: "<left_capture_id>",
+  right_measurement_id: "<right_capture_id>",
+  sub_measurement_id: "<sub_capture_id>",
   room_dimensions: { length: 12, width: 10, height: 8 }
 })
 ```
@@ -322,8 +322,8 @@ After user makes the physical change and a new measurement is taken:
 ```
 rew_optimize_room({
   action: "validate_adjustment",
-  measurement_id: "<post_adjustment_uuid>",
-  pre_measurement_id: "<pre_adjustment_uuid>",
+  measurement_id: "<post_adjustment_capture_id>",
+  pre_measurement_id: "<pre_adjustment_capture_id>",
   target_frequency_hz: 80,
   target_category: "peak"
 })
@@ -342,10 +342,10 @@ Result classification:
 ```
 rew_optimize_room({
   action: "check_progress",
-  measurement_id: "<current_uuid>",
-  left_measurement_id: "<left_uuid>",
-  right_measurement_id: "<right_uuid>",
-  sub_measurement_id: "<sub_uuid>"
+  measurement_id: "<current_capture_id>",
+  left_measurement_id: "<left_capture_id>",
+  right_measurement_id: "<right_capture_id>",
+  sub_measurement_id: "<sub_capture_id>"
 })
 ```
 
@@ -414,7 +414,7 @@ rew_api_list_measurements({})
 Returns array of measurement summaries with UUIDs. Then fetch specific ones:
 
 ```
-rew_api_get_measurement({ uuid: "<measurement_uuid>" })
+rew_api_get_measurement({ measurement_uuid: "<measurement_uuid>" })
 ```
 
 ### Import Into REW
@@ -522,14 +522,6 @@ Read resource: session://<session_id>
 ```
 
 Returns the current sequence step, all measurement UUIDs, and metadata. Use this to resume a workflow after interruption rather than calling `get_status`.
-
-### Tracking Recommendations
-
-```
-Read resource: recommendations://<session_id>
-```
-
-Returns active recommendations from the most recent analysis. Use this to recall what was recommended without re-running `analyze_room`.
 
 ### Accessing Measurement Data
 

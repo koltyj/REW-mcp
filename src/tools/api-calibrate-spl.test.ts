@@ -7,6 +7,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { shutdownPlayback } from './playback.js';
 import { executeApiCalibrateSPL } from './api-calibrate-spl.js';
 import { REWApiError } from '../api/rew-api-error.js';
 import type { SPLValues, SPLMeterConfigInput } from '../api/schemas.js';
@@ -23,6 +24,8 @@ const mockGetActiveApiClient = vi.mocked(getActiveApiClient);
 describe('executeApiCalibrateSPL', () => {
   // Mock client structure
   const mockClient = {
+    getGeneratorSignal: vi.fn(),
+    getGeneratorLevel: vi.fn(),
     setGeneratorSignal: vi.fn(),
     setGeneratorLevel: vi.fn(),
     executeGeneratorCommand: vi.fn(),
@@ -32,11 +35,20 @@ describe('executeApiCalibrateSPL', () => {
   };
 
   beforeEach(() => {
-    vi.clearAllMocks();
+    vi.resetAllMocks();
+    mockClient.getGeneratorLevel.mockResolvedValue({ value: -20, unit: 'dBFS' });
+    mockClient.getGeneratorSignal.mockResolvedValue('pinknoise');
+    mockClient.executeGeneratorCommand.mockResolvedValue(true);
+    mockClient.executeSPLMeterCommand.mockResolvedValue(true);
+    mockClient.setSPLMeterConfig.mockResolvedValue(true);
+    mockClient.getSPLMeterLevels.mockResolvedValue({ spl: 67, splWeighting: 'C', filter: 'Slow' });
     vi.useFakeTimers();
   });
 
-  afterEach(() => {
+  afterEach(async () => {
+    mockClient.executeGeneratorCommand.mockResolvedValue(true);
+    mockClient.executeSPLMeterCommand.mockResolvedValue(true);
+    await shutdownPlayback();
     vi.useRealTimers();
   });
 
@@ -86,25 +98,51 @@ describe('executeApiCalibrateSPL', () => {
       expect(mockClient.setGeneratorLevel).toHaveBeenCalledWith(-20, 'dBFS');
     });
 
-    it('should start generator and wait for 2s stabilization delay', async () => {
+    it('verifies a live meter before sending Play and stops after 60 seconds', async () => {
       mockClient.setGeneratorSignal.mockResolvedValue(true);
       mockClient.setGeneratorLevel.mockResolvedValue(true);
-      mockClient.executeGeneratorCommand.mockResolvedValue(true);
-      mockClient.setSPLMeterConfig.mockResolvedValue(true);
-      mockClient.executeSPLMeterCommand.mockResolvedValue(true);
-
       const promise = executeApiCalibrateSPL({ action: 'start' });
+      await vi.advanceTimersByTimeAsync(900);
+      expect(mockClient.executeGeneratorCommand).not.toHaveBeenCalledWith('Play');
+      await vi.advanceTimersByTimeAsync(2100);
+      expect((await promise).status).toBe('success');
+      expect(mockClient.executeGeneratorCommand).toHaveBeenLastCalledWith('Play');
+      await vi.advanceTimersByTimeAsync(60000);
+      expect(mockClient.executeGeneratorCommand).toHaveBeenLastCalledWith('Stop');
+      expect(mockClient.executeSPLMeterCommand).toHaveBeenLastCalledWith(1, 'Stop');
+    });
 
-      // After 1.9s, SPL meter config should not be called yet
-      await vi.advanceTimersByTimeAsync(1900);
-      expect(mockClient.setSPLMeterConfig).not.toHaveBeenCalled();
+    it.each(['meter failed', 'cancelled', 'stale reading', 'over target', 'unconfirmed stop'])('ends playback on %s', async scenario => {
+      mockClient.setGeneratorSignal.mockResolvedValue(true);
+      mockClient.setGeneratorLevel.mockResolvedValue(true);
+      const controller = new AbortController();
+      const reading = { spl: 65, splWeighting: 'C', filter: 'Slow', elapsedTime: 4 };
+      mockClient.getSPLMeterLevels.mockResolvedValue(reading);
+      const pending = executeApiCalibrateSPL({ action: 'start' }, controller.signal);
+      await vi.advanceTimersByTimeAsync(1100);
+      expect(mockClient.executeGeneratorCommand).toHaveBeenLastCalledWith('Play');
+      if (scenario === 'meter failed') mockClient.getSPLMeterLevels.mockRejectedValue(new Error('disconnected'));
+      if (scenario === 'cancelled') controller.abort();
+      if (scenario === 'over target') mockClient.getSPLMeterLevels.mockResolvedValue({ ...reading, spl: 99, elapsedTime: 6 });
+      if (scenario === 'unconfirmed stop') mockClient.executeGeneratorCommand.mockResolvedValue(false);
+      await vi.advanceTimersByTimeAsync(2000);
+      const result = await pending;
+      expect(result.status).toBe('error');
+      if (scenario === 'unconfirmed stop') expect(result.message).toMatch(/Mute the output/);
+      expect(mockClient.executeGeneratorCommand).toHaveBeenLastCalledWith('Stop');
+      expect(mockClient.executeSPLMeterCommand).toHaveBeenLastCalledWith(1, 'Stop');
+    });
 
-      // After 2s total, SPL meter config should be called
-      await vi.advanceTimersByTimeAsync(200);
-      expect(mockClient.setSPLMeterConfig).toHaveBeenCalled();
-
-      await vi.advanceTimersByTimeAsync(1000);
-      await promise;
+    it('stops the original meter if a later check fails', async () => {
+      mockClient.setGeneratorSignal.mockResolvedValue(true);
+      mockClient.setGeneratorLevel.mockResolvedValue(true);
+      const start = executeApiCalibrateSPL({ action: 'start', meter_id: 2 });
+      await vi.advanceTimersByTimeAsync(3000);
+      expect((await start).status).toBe('success');
+      mockClient.getSPLMeterLevels.mockRejectedValue(new Error('offline'));
+      expect((await executeApiCalibrateSPL({ action: 'check' })).status).toBe('error');
+      expect(mockClient.executeSPLMeterCommand).toHaveBeenLastCalledWith(2, 'Stop');
+      expect(mockClient.executeGeneratorCommand).toHaveBeenLastCalledWith('Stop');
     });
 
     it('should configure SPL meter with weighting', async () => {
@@ -195,16 +233,18 @@ describe('executeApiCalibrateSPL', () => {
     it('should return error when executeGeneratorCommand Play fails', async () => {
       mockClient.setGeneratorSignal.mockResolvedValue(true);
       mockClient.setGeneratorLevel.mockResolvedValue(true);
-      mockClient.executeGeneratorCommand.mockResolvedValue(false);
+      mockClient.executeGeneratorCommand.mockImplementation(async command => command !== 'Play');
 
-      const result = await executeApiCalibrateSPL({ action: 'start' });
+      const pending = executeApiCalibrateSPL({ action: 'start' });
+      await vi.advanceTimersByTimeAsync(3000);
+      const result = await pending;
 
       expect(result.status).toBe('error');
       expect(result.error_type).toBe('api_error');
       expect(result.message).toContain('Failed to start generator');
     });
 
-    it('should stop generator and return error when setSPLMeterConfig fails', async () => {
+    it('should leave generator off when setSPLMeterConfig fails', async () => {
       mockClient.setGeneratorSignal.mockResolvedValue(true);
       mockClient.setGeneratorLevel.mockResolvedValue(true);
       mockClient.executeGeneratorCommand.mockResolvedValue(true);
@@ -220,7 +260,7 @@ describe('executeApiCalibrateSPL', () => {
       expect(mockClient.executeGeneratorCommand).toHaveBeenCalledWith('Stop');
     });
 
-    it('should stop generator and return error when executeSPLMeterCommand Start fails', async () => {
+    it('should leave generator off when executeSPLMeterCommand Start fails', async () => {
       mockClient.setGeneratorSignal.mockResolvedValue(true);
       mockClient.setGeneratorLevel.mockResolvedValue(true);
       mockClient.executeGeneratorCommand.mockResolvedValue(true);
@@ -461,7 +501,7 @@ describe('executeApiCalibrateSPL', () => {
       const result = await executeApiCalibrateSPL({ action: 'stop' });
 
       expect(result.data?.success).toBe(false);
-      expect(result.data?.message).toContain('warnings');
+      expect(result.data?.message).toContain('Mute the output');
     });
 
     it('should return warning message when SPL meter stop fails', async () => {
@@ -471,7 +511,7 @@ describe('executeApiCalibrateSPL', () => {
       const result = await executeApiCalibrateSPL({ action: 'stop' });
 
       expect(result.data?.success).toBe(false);
-      expect(result.data?.message).toContain('warnings');
+      expect(result.data?.message).toContain('Mute the output');
     });
   });
 

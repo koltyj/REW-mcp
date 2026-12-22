@@ -15,7 +15,7 @@ export const ApiSPLMeterInputSchema = z.object({
   action: z.enum(['start', 'stop', 'read', 'configure', 'list_meters'])
     .describe('SPL meter action to perform'),
 
-  meter_id: z.number().int().min(1).default(1)
+  meter_id: z.number().int().min(1).max(4).default(1)
     .describe('SPL meter ID (starts at 1)'),
   
   config: z.object({
@@ -23,9 +23,13 @@ export const ApiSPLMeterInputSchema = z.object({
       .describe('Display mode; sets showSPL/showLeq/showSEL'),
     weighting: z.enum(['A', 'C', 'Z']).optional()
       .describe('Frequency weighting (A=human hearing, C=flat low freq, Z=unweighted); applied to SPL, Leq and SEL'),
+    splWeighting: z.enum(['A', 'C', 'Z']).optional(),
+    leqWeighting: z.enum(['A', 'C', 'Z']).optional(),
+    selWeighting: z.enum(['A', 'C', 'Z']).optional(),
     filter: z.enum(['Slow', 'Fast']).optional()
       .describe('Time weighting filter (REW supports Fast and Slow)')
-  }).optional()
+  }).strict().refine(input => !(input.weighting && (input.splWeighting || input.leqWeighting || input.selWeighting)),
+    'Use either a common weighting or separate SPL, Leq and SEL weightings.').optional()
     .describe('SPL meter configuration')
 });
 
@@ -38,9 +42,11 @@ export interface ApiSPLMeterResult {
   meter_id: number;
   levels?: {
     spl_db: number;
-    leq_db: number;
-    sel_db: number;
+    leq_db?: number;
+    sel_db?: number;
     weighting: string;
+    leq_weighting?: string;
+    sel_weighting?: string;
     filter: string;
     elapsed_time_s?: number;
   };
@@ -88,9 +94,8 @@ export async function executeApiSPLMeter(input: ApiSPLMeterInput): Promise<ToolR
       }
 
       case 'start': {
-        // Configure first if config provided
-        if (validated.config) {
-          await client.setSPLMeterConfig(meterId, validated.config);
+        if (validated.config && !await client.setSPLMeterConfig(meterId, validated.config)) {
+          return { status: 'error', error_type: 'api_error', message: 'REW did not confirm the SPL meter configuration.' };
         }
 
         const success = await client.executeSPLMeterCommand(meterId, 'Start');
@@ -127,7 +132,7 @@ export async function executeApiSPLMeter(input: ApiSPLMeterInput): Promise<ToolR
       case 'read': {
         const levels = await client.getSPLMeterLevels(meterId);
 
-        if (!levels) {
+        if (typeof levels?.spl !== 'number' || !Number.isFinite(levels.spl) || levels.spl <= -180) {
           return {
             status: 'success',
             data: {
@@ -144,13 +149,15 @@ export async function executeApiSPLMeter(input: ApiSPLMeterInput): Promise<ToolR
           data: {
             action: 'read',
             success: true,
-            message: `SPL: ${(levels.spl ?? 0).toFixed(1)} dB${levels.splWeighting ?? ''}`,
+            message: `SPL: ${levels.spl.toFixed(1)} dB${levels.splWeighting ?? ''}`,
             meter_id: meterId,
             levels: {
-              spl_db: levels.spl ?? 0,
-              leq_db: levels.leq ?? 0,
-              sel_db: levels.sel ?? 0,
+              spl_db: levels.spl,
+              leq_db: levels.leq,
+              sel_db: levels.sel,
               weighting: levels.splWeighting ?? '',
+              leq_weighting: levels.leqWeighting,
+              sel_weighting: levels.selWeighting,
               filter: levels.filter ?? '',
               elapsed_time_s: levels.elapsedTime
             }

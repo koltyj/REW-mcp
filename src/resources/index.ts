@@ -1,8 +1,7 @@
 /**
  * Resource Registration
  *
- * Registers all MCP resources for session state, measurement data,
- * and recommendations access.
+ * Registers session, measurement and history resources.
  */
 
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
@@ -14,8 +13,7 @@ import {
 
 // Session list is accessed via listSessionResources from session-resource.js
 import { readSessionResource, listSessionResources } from './session-resource.js';
-import { readMeasurementResource } from './measurement-resource.js';
-import { readRecommendationsResource } from './recommendations-resource.js';
+import { readMeasurementResource, listMeasurementResources } from './measurement-resource.js';
 import { readHistoryResource } from './history-resource.js';
 
 /**
@@ -26,7 +24,7 @@ export function registerResources(server: Server): void {
   server.setRequestHandler(ListResourcesRequestSchema, async () => {
     const sessionResources = listSessionResources();
     return {
-      resources: sessionResources,
+      resources: [...sessionResources, ...listMeasurementResources()],
     };
   });
 
@@ -44,12 +42,6 @@ export function registerResources(server: Server): void {
           uriTemplate: 'measurement://{measurement_id}',
           name: 'Measurement Data',
           description: 'Access full measurement data including frequency response arrays',
-          mimeType: 'application/json',
-        },
-        {
-          uriTemplate: 'recommendations://{session_id}',
-          name: 'Session Recommendations',
-          description: 'Access recommendations for a measurement session',
           mimeType: 'application/json',
         },
         {
@@ -88,16 +80,6 @@ export function registerResources(server: Server): void {
 
       case 'measurement': {
         const data = readMeasurementResource(path);
-        contents = {
-          uri,
-          mimeType: 'application/json',
-          text: JSON.stringify(data, null, 2),
-        };
-        break;
-      }
-
-      case 'recommendations': {
-        const data = readRecommendationsResource(path);
         contents = {
           uri,
           mimeType: 'application/json',

@@ -564,7 +564,7 @@ describe('GLM Comparison Module', () => {
 
     const result = compareGLMCalibration(mockMeasurement, mockMeasurement);
     expect(result.mode).toBe('full_comparison');
-    expect(result.confidence).toBe('high');
+    expect(result.confidence).toBe('uncertain');
   });
 
   it('analyzePostOnly returns heuristic mode', () => {
@@ -591,7 +591,7 @@ describe('GLM Comparison Module', () => {
 
     const result = analyzePostOnly(mockMeasurement);
     expect(result.mode).toBe('post_only_heuristic');
-    expect(result.confidence).toBe('medium');
+    expect(result.confidence).toBe('uncertain');
     expect(result.glm_successes).toHaveLength(0); // Cannot determine without baseline
   });
 });

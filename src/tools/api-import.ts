@@ -11,7 +11,8 @@ import { REWApiError } from '../api/rew-api-error.js';
 import type { ImportResult } from '../api/rew-client.js';
 import type { ToolResponse } from '../types/index.js';
 
-// Input schema
+const floatSample = z.number().refine(value => Number.isFinite(Math.fround(value)), 'Expected a finite float32 value');
+
 export const ApiImportInputSchema = z.object({
   action: z.enum([
     'frequency_response_file', 'frequency_response_data',
@@ -38,15 +39,15 @@ export const ApiImportInputSchema = z.object({
     .describe('Data actions: name of the measurement REW creates'),
 
   data: z.object({
-    frequencies: z.array(z.number()).optional()
+    frequencies: z.array(z.number().finite()).optional()
       .describe('Frequencies in Hz (for frequency_response_data). Must be evenly spaced: a constant Hz step, or a whole number of points per octave.'),
-    magnitudes: z.array(z.number()).optional()
+    magnitudes: z.array(floatSample).optional()
       .describe('Magnitudes in dB SPL, one per frequency (for frequency_response_data)'),
-    phases: z.array(z.number()).optional()
+    phases: z.array(floatSample).optional()
       .describe('Phases in degrees, one per frequency (for frequency_response_data)'),
-    samples: z.array(z.number()).optional()
+    samples: z.array(floatSample).min(1).optional()
       .describe('Sample array (for impulse_response_data)'),
-    sample_rate: z.number().optional()
+    sample_rate: z.number().finite().positive().optional()
       .describe('Sample rate in Hz (for impulse_response_data)')
   }).optional()
     .describe('Data for data-based imports')
@@ -57,6 +58,7 @@ export type ApiImportInput = z.infer<typeof ApiImportInputSchema>;
 export interface ApiImportResult {
   action: string;
   success: boolean;
+  pending?: boolean;
   message: string;
   /** The first measurement the import created. */
   uuid?: string;
@@ -116,6 +118,7 @@ function importOutcome(action: string, what: string, result: ImportResult): Tool
     data: {
       action,
       success: result.success,
+      ...(result.success && !result.uuid ? { pending: true } : {}),
       message,
       uuid: result.uuid,
       uuids: uuids.length > 1 ? uuids : undefined
@@ -264,13 +267,6 @@ export async function executeApiImport(input: ApiImportInput): Promise<ToolRespo
         );
       }
 
-      default:
-        return {
-          status: 'error',
-          error_type: 'validation_error',
-          message: `Unknown action: ${validated.action}`,
-          suggestion: 'Use one of: frequency_response_file, frequency_response_data, impulse_response_file, impulse_response_data, rta_file, sweep_recording'
-        };
     }
 
   } catch (error) {

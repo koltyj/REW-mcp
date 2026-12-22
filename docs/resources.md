@@ -11,6 +11,12 @@ The server exposes two kinds of resources:
 
 All resources are read-only and return JSON payloads.
 
+## Reopening captures
+
+Use the `measurement_id` from a tool result or the URI from `resources/list`. Both work after a restart with the same [data directory](architecture.md). Each import or stored API fetch gets a new ID. REW may reuse a source UUID when the same measurement is loaded twice. The server checks for ambiguous source IDs before it stores an API result.
+
+`rew_ingest_measurement` saves the complete input text locally. `rew_api_get_measurement` saves the requested response, including its smoothing setting, and the impulse response when requested. Set `store_measurement` to `false` for an API read without a local copy. Any client using the same data directory can read its stored measurements.
+
 ## Dynamic Resources
 
 When sessions or stored measurements exist, `resources/list` returns entries such as:
@@ -25,9 +31,9 @@ When sessions or stored measurements exist, `resources/list` returns entries suc
       "mimeType": "application/json"
     },
     {
-      "uri": "measurement://left_baseline",
-      "name": "Measurement left_baseline",
-      "description": "L - baseline (frequency_response)",
+      "uri": "measurement://l_baseline_29d168c7-db79-4557-a386-00db628de8c1",
+      "name": "Measurement l_baseline_29d168c7-db79-4557-a386-00db628de8c1",
+      "description": "studio / desk / L / baseline / mlp / frequency_response / 2026-03-15T14:21:55.011Z",
       "mimeType": "application/json"
     }
   ]
@@ -42,7 +48,6 @@ The server advertises these templates:
 |--------------|---------|
 | `session://{session_id}` | Session state and measurement progress |
 | `measurement://{measurement_id}` | Stored measurement data and metadata |
-| `recommendations://{session_id}` | Optimization recommendations for a session |
 | `history://{session_id}` | Measurement history and summaries for a session |
 
 ## Resource Payloads
@@ -58,6 +63,7 @@ Returns session progress without embedding full frequency-response arrays.
   "sequence_step": "measuring_left",
   "measurements": [
     {
+      "measurement_id": "l_baseline_29d168c7-db79-4557-a386-00db628de8c1",
       "uuid": "8f43a5d4-4be2-45fd-a9b6-34fbcda52828",
       "name": "Left speaker",
       "channel": "left",
@@ -75,11 +81,15 @@ Returns stored frequency-response data and metadata for a measurement created th
 
 ```json
 {
-  "id": "left_baseline",
+  "id": "l_baseline_29d168c7-db79-4557-a386-00db628de8c1",
   "metadata": {
     "speaker_id": "L",
     "condition": "baseline",
-    "mic_position_id": "mlp"
+    "project_id": "studio",
+    "layout_id": "desk",
+    "room_revision": "B",
+    "mic_position_id": "mlp",
+    "mic_pose": { "x_m": 1, "y_m": 2, "z_m": 1.2, "yaw_deg": 90 }
   },
   "frequency_response": {
     "frequencies_hz": [20, 25, 31.5],
@@ -90,13 +100,9 @@ Returns stored frequency-response data and metadata for a measurement created th
 }
 ```
 
-### `recommendations://{session_id}`
-
-Returns recommendation state for a session-driven optimization workflow.
-
 ### `history://{session_id}`
 
-Returns measurement history and summaries associated with a session.
+Returns measurement history for active and stopped sessions. Each entry links to a saved capture by `measurement_id`. The source REW UUID appears separately as `measurement_uuid`. The summary contains the peak SPL, frequency range and peak-to-peak spread in the 20 to 200 Hz band when available. An entry without an exact capture link has an empty summary.
 
 ## Reading a Resource
 
@@ -108,7 +114,7 @@ Example request:
   "id": 1,
   "method": "resources/read",
   "params": {
-    "uri": "measurement://left_baseline"
+    "uri": "measurement://l_baseline_29d168c7-db79-4557-a386-00db628de8c1"
   }
 }
 ```

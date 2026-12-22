@@ -47,18 +47,10 @@ export function getOptimizationWorkflowMessages(
     );
   }
 
-  // Build session state summary for embedded resource
   const sessionSummary = {
-    session_id: session.session_id,
-    sequence_step: session.sequence_step,
-    measurements: session.measurements.map(m => ({
-      channel: m.channel,
-      name: m.name,
-      uuid: m.uuid,
-      timestamp: new Date(m.timestamp).toISOString(),
-    })),
-    target_spl: session.target_spl,
-    notes: session.notes,
+    ...session,
+    measurements_completed: session.measurements.length,
+    measurements: session.measurements.map(m => ({ ...m, timestamp: new Date(m.timestamp).toISOString() })),
   };
 
   const measurementsList = session.measurements
@@ -100,7 +92,7 @@ Current session state is embedded above. Use analysis and optimization tools to:
 ## OPTIMIZATION PROCESS
 
 ### Analysis Phase
-1. Run unified room analysis on measurements
+1. Run unified room analysis with each saved measurement_id. Use uuid only for REW API lookups.
 2. Review identified issues (SBIR, modes, symmetry)
 3. Check severity and recommended fixes
 

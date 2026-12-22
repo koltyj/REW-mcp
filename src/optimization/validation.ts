@@ -5,6 +5,7 @@
  * Provides actionable next steps based on improvement classification.
  */
 
+import { bandStats, matchedResponses } from '../analysis/frequency-bands.js';
 import { detectPeaks, detectNulls } from '../analysis/peaks-nulls.js';
 import type { StoredMeasurement, FrequencyResponseData } from '../types/index.js';
 
@@ -48,18 +49,11 @@ export function validateAdjustment(
   preMeasurement: StoredMeasurement,
   postMeasurement: StoredMeasurement,
   targetIssue: TargetIssue
-): ValidationResult {
-  // Calculate the relevant metric based on category
-  const preValue = calculateMetricForCategory(
-    preMeasurement,
-    targetIssue.category,
-    targetIssue.frequency_hz
-  );
-  const postValue = calculateMetricForCategory(
-    postMeasurement,
-    targetIssue.category,
-    targetIssue.frequency_hz
-  );
+): ValidationResult | null {
+  const { left, right } = matchedResponses(preMeasurement.frequency_response, postMeasurement.frequency_response);
+  const preValue = calculateMetricForCategory(left, targetIssue.category, targetIssue.frequency_hz);
+  const postValue = calculateMetricForCategory(right, targetIssue.category, targetIssue.frequency_hz);
+  if (preValue === null || postValue === null) return null;
 
   // Calculate improvement
   const improvementDb = preValue - postValue;
@@ -128,31 +122,20 @@ export function validateAdjustment(
  * Calculate the relevant metric based on issue category.
  */
 function calculateMetricForCategory(
-  measurement: StoredMeasurement,
+  fr: FrequencyResponseData,
   category: string,
   frequencyHz: number
-): number {
-  const fr = measurement.frequency_response;
-
-  switch (category) {
-    case 'peak':
-      return calculatePeakDeviation(fr, frequencyHz);
-
-    case 'null':
-      return calculateNullDepth(fr, frequencyHz);
-
-    case 'sub_integration':
-      return calculateCrossoverVariance(fr);
-
-    case 'lr_symmetry':
-      // For L/R symmetry, we need separate measurements
-      // For now, return overall variance as proxy
-      return measurement.quick_stats.variance_20_200hz_db;
-
-    default:
-      // Default: overall 40-200 Hz variance
-      return calculateBandVariance(fr, 40, 200);
+): number | null {
+  if (category === 'peak' || category === 'null') {
+    const covered = fr.frequencies_hz.some((f, i, bins) =>
+      i > 0 && i < bins.length - 1 && Math.abs(f - frequencyHz) <= 5
+    );
+    if (!covered) return null;
+    return category === 'peak' ? calculatePeakDeviation(fr, frequencyHz) : calculateNullDepth(fr, frequencyHz);
   }
+  if (category === 'sub_integration') return bandStats(fr, 40, 100).peakToPeak;
+  if (category === 'lr_symmetry') return bandStats(fr, 20, 200).peakToPeak;
+  return bandStats(fr, 40, 200).peakToPeak;
 }
 
 /**
@@ -177,34 +160,6 @@ function calculateNullDepth(fr: FrequencyResponseData, targetHz: number): number
   const matchedNull = nulls.find(n => Math.abs(n.frequency_hz - targetHz) < 5);
 
   return matchedNull ? matchedNull.depth_db : 0;
-}
-
-/**
- * Calculate variance in crossover region (40-100 Hz).
- */
-function calculateCrossoverVariance(fr: FrequencyResponseData): number {
-  return calculateBandVariance(fr, 40, 100);
-}
-
-/**
- * Calculate variance in frequency band.
- */
-function calculateBandVariance(fr: FrequencyResponseData, minHz: number, maxHz: number): number {
-  const { frequencies_hz, spl_db } = fr;
-  const values: number[] = [];
-
-  for (let i = 0; i < frequencies_hz.length; i++) {
-    if (frequencies_hz[i] >= minHz && frequencies_hz[i] <= maxHz) {
-      values.push(spl_db[i]);
-    }
-  }
-
-  if (values.length === 0) return 0;
-
-  const maxVal = Math.max(...values);
-  const minVal = Math.min(...values);
-
-  return maxVal - minVal;
 }
 
 // ============================================================================
@@ -240,11 +195,11 @@ function getMetricName(category: string, frequencyHz: number): string {
     case 'null':
       return `Null at ${frequencyHz.toFixed(0)} Hz`;
     case 'sub_integration':
-      return 'Sub integration variance';
+      return 'Sub integration peak-to-peak range';
     case 'lr_symmetry':
-      return 'L/R symmetry';
+      return 'L/R symmetry proxy using peak-to-peak bass range';
     default:
-      return 'Bass variance';
+      return 'Peak-to-peak bass range';
   }
 }
 

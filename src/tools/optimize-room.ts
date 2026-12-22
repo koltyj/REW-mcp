@@ -6,8 +6,11 @@
  */
 
 import { z } from 'zod';
+import { RoomDimensionsFeetSchema, getRelatedMeasurement } from './room-input.js';
+import { CaptureContextSchema } from '../store/metadata.js';
 import { measurementStore } from '../store/measurement.js';
 import { tuiEventBus } from '../events/index.js';
+import { roomDimensionsFromFeet, matchRoomModes } from '../analysis/room-modes.js';
 import { detectPeaks, detectNulls } from '../analysis/peaks-nulls.js';
 import { analyzeSubIntegration } from '../analysis/sub-integration.js';
 import { prioritizeIssues } from '../interpretation/prioritization.js';
@@ -22,10 +25,11 @@ import {
   type TargetIssue
 } from '../optimization/validation.js';
 import {
+  calculateLRDeviation,
   evaluateSuccessCriteria,
   type SuccessCriteriaResult
 } from '../optimization/success-criteria.js';
-import type { ToolResponse, RoomDimensions } from '../types/index.js';
+import type { ToolResponse } from '../types/index.js';
 import type { IssueInput, PrioritizedIssue } from '../interpretation/types.js';
 import type { PlacementRecommendation } from '../optimization/types.js';
 
@@ -34,6 +38,7 @@ import type { PlacementRecommendation } from '../optimization/types.js';
 // ============================================================================
 
 export const OptimizeRoomInputSchema = z.object({
+  project_id: CaptureContextSchema.shape.project_id,
   action: z.enum(['get_recommendation', 'validate_adjustment', 'check_progress'])
     .describe('Action to perform'),
 
@@ -58,11 +63,7 @@ export const OptimizeRoomInputSchema = z.object({
     .describe('Right channel measurement for L/R analysis'),
   sub_measurement_id: z.string().optional()
     .describe('Subwoofer measurement for integration analysis'),
-  room_dimensions: z.object({
-    length: z.number().positive(),
-    width: z.number().positive(),
-    height: z.number().positive()
-  }).optional()
+  room_dimensions: RoomDimensionsFeetSchema.optional()
     .describe('Room dimensions (in feet) for listening position recommendations')
 });
 
@@ -150,7 +151,7 @@ async function getRecommendation(
   input: OptimizeRoomInput
 ): Promise<ToolResponse<GetRecommendationResult>> {
   // Get primary measurement
-  const measurement = measurementStore.get(input.measurement_id);
+  const measurement = measurementStore.get(input.measurement_id, input.project_id);
   if (!measurement) {
     return {
       status: 'error',
@@ -162,7 +163,10 @@ async function getRecommendation(
   const allIssues: IssueInput[] = [];
 
   // 1. Detect peaks and nulls
-  const peaks = detectPeaks(measurement.frequency_response, { threshold_db: 3 });
+  const detected = detectPeaks(measurement.frequency_response, { threshold_db: 3 });
+  const peaks = input.room_dimensions
+    ? matchRoomModes(detected, roomDimensionsFromFeet(input.room_dimensions)).peaks
+    : detected;
   const nulls = detectNulls(measurement.frequency_response, { threshold_db: -3 });
 
   // Convert peaks to issues
@@ -171,7 +175,7 @@ async function getRecommendation(
       issue: `Peak at ${peak.frequency_hz.toFixed(0)} Hz (${peak.deviation_db.toFixed(1)} dB)`,
       severity: peak.deviation_db > 6 ? 'significant' : peak.deviation_db > 4 ? 'moderate' : 'minor',
       fixability: 'placement',
-      category: peak.q_factor > 5 ? 'sbir' : 'peak'
+      category: peak.mode_correlation ? 'room_modes' : peak.q_factor > 5 ? 'sbir' : 'peak'
     });
   });
 
@@ -187,8 +191,8 @@ async function getRecommendation(
 
   // 2. L/R symmetry analysis (if provided)
   if (input.left_measurement_id && input.right_measurement_id) {
-    const leftMeasurement = measurementStore.get(input.left_measurement_id);
-    const rightMeasurement = measurementStore.get(input.right_measurement_id);
+    const leftMeasurement = getRelatedMeasurement(measurement, input.left_measurement_id);
+    const rightMeasurement = getRelatedMeasurement(measurement, input.right_measurement_id);
 
     if (!leftMeasurement || !rightMeasurement) {
       return {
@@ -200,6 +204,9 @@ async function getRecommendation(
 
     // Calculate L/R deviation
     const lrDeviation = calculateLRDeviation(leftMeasurement, rightMeasurement);
+    if (lrDeviation === null) {
+      return { status: 'error', error_type: 'insufficient_data', message: 'L/R comparison needs shared frequencies between 40 and 200 Hz.' };
+    }
     if (lrDeviation > 2) {
       allIssues.push({
         issue: `L/R imbalance (${lrDeviation.toFixed(1)} dB deviation)`,
@@ -212,7 +219,7 @@ async function getRecommendation(
 
   // 3. Sub integration analysis (if provided)
   if (input.sub_measurement_id) {
-    const subMeasurement = measurementStore.get(input.sub_measurement_id);
+    const subMeasurement = getRelatedMeasurement(measurement, input.sub_measurement_id);
     if (!subMeasurement) {
       return {
         status: 'error',
@@ -290,7 +297,7 @@ async function getRecommendation(
     // Generate listening position recommendation
     recommendation = generateListeningPositionRecommendation(
       topIssue,
-      input.room_dimensions as RoomDimensions | undefined
+      input.room_dimensions
     );
   } else {
     // Generate standard placement recommendation
@@ -344,8 +351,8 @@ async function validateAdjustmentAction(
   }
 
   // Get measurements
-  const preMeasurement = measurementStore.get(input.pre_measurement_id);
-  const postMeasurement = measurementStore.get(input.measurement_id);
+  const preMeasurement = measurementStore.get(input.pre_measurement_id, input.project_id);
+  const postMeasurement = measurementStore.get(input.measurement_id, input.project_id);
 
   if (!preMeasurement) {
     return {
@@ -363,6 +370,10 @@ async function validateAdjustmentAction(
     };
   }
 
+  if (preMeasurement.metadata?.project_id !== postMeasurement.metadata?.project_id) {
+    return { status: 'error', error_type: 'validation_error', message: 'Choose measurements from one project.' };
+  }
+
   // Validate the adjustment
   const targetIssue: TargetIssue = {
     frequency_hz: input.target_frequency_hz,
@@ -375,6 +386,9 @@ async function validateAdjustmentAction(
     targetIssue
   );
 
+  if (!validationResult) {
+    return { status: 'error', error_type: 'insufficient_data', message: 'The target lacks shared frequency samples before and after the adjustment.' };
+  }
   tuiEventBus.emit('optimization:validated', validationResult);
 
   return {
@@ -391,7 +405,7 @@ async function validateAdjustmentAction(
  * Check overall progress toward target criteria.
  *
  * Evaluates zone-based success criteria:
- * - smoothness (40-200 Hz variance)
+ * - smoothness (40-200 Hz peak-to-peak range)
  * - L/R balance (if measurements provided)
  * - sub integration (if sub measurement provided)
  *
@@ -401,7 +415,7 @@ async function checkProgressAction(
   input: OptimizeRoomInput
 ): Promise<ToolResponse<CheckProgressResult>> {
   // Get primary measurement
-  const measurement = measurementStore.get(input.measurement_id);
+  const measurement = measurementStore.get(input.measurement_id, input.project_id);
   if (!measurement) {
     return {
       status: 'error',
@@ -412,16 +426,22 @@ async function checkProgressAction(
 
   // Get optional measurements
   const leftMeasurement = input.left_measurement_id
-    ? measurementStore.get(input.left_measurement_id)
+    ? getRelatedMeasurement(measurement, input.left_measurement_id)
     : undefined;
 
   const rightMeasurement = input.right_measurement_id
-    ? measurementStore.get(input.right_measurement_id)
+    ? getRelatedMeasurement(measurement, input.right_measurement_id)
     : undefined;
 
   const subMeasurement = input.sub_measurement_id
-    ? measurementStore.get(input.sub_measurement_id)
+    ? getRelatedMeasurement(measurement, input.sub_measurement_id)
     : undefined;
+
+  if ((input.left_measurement_id && !leftMeasurement) ||
+      (input.right_measurement_id && !rightMeasurement) ||
+      (input.sub_measurement_id && !subMeasurement)) {
+    return { status: 'error', error_type: 'measurement_not_found', message: 'An optional measurement was not found in this project.' };
+  }
 
   // Evaluate success criteria
   const result = evaluateSuccessCriteria(measurement, {
@@ -436,36 +456,4 @@ async function checkProgressAction(
     status: 'success',
     data: result
   };
-}
-
-// ============================================================================
-// Helpers
-// ============================================================================
-
-/**
- * Calculate maximum L/R deviation in bass region (40-200 Hz).
- */
-function calculateLRDeviation(
-  leftMeasurement: any,
-  rightMeasurement: any
-): number {
-  const { frequencies_hz: leftFreqs, spl_db: leftSpl } = leftMeasurement.frequency_response;
-  const { frequencies_hz: rightFreqs, spl_db: rightSpl } = rightMeasurement.frequency_response;
-
-  let maxDeviation = 0;
-
-  for (let i = 0; i < leftFreqs.length; i++) {
-    const freq = leftFreqs[i];
-    if (freq < 40 || freq > 200) continue;
-
-    const rightIndex = rightFreqs.findIndex((f: number) => Math.abs(f - freq) < 1);
-    if (rightIndex === -1) continue;
-
-    const deviation = Math.abs(leftSpl[i] - rightSpl[rightIndex]);
-    if (deviation > maxDeviation) {
-      maxDeviation = deviation;
-    }
-  }
-
-  return maxDeviation;
 }

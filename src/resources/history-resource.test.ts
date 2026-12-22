@@ -10,6 +10,7 @@ import { readHistoryResource } from './history-resource.js';
 import {
   createSession,
   updateSession,
+  endSession,
   clearAllSessions,
 } from '../session/index.js';
 import { measurementStore } from '../store/measurement.js';
@@ -84,57 +85,46 @@ describe('history-resource', () => {
       expect(result.measurements[1].channel).toBe('right');
     });
 
-    it('includes measurement summary when correlated by name (with uuid present)', () => {
-      // Store a measurement in the measurement store with matching name
-      const storedMeasurement = createMockMeasurement({
-        id: 'some_other_id',
-        parsed_file_metadata: { measurement_name: 'Left Speaker' },
-      });
-      measurementStore.store(storedMeasurement);
-
-      // Create session with measurement that has a uuid but also matching name
-      // The correlation checks both id === uuid OR name match
+    it('never guesses the stored capture from a matching name or REW UUID', () => {
+      const source = {
+        uuid: 'rew-source', name: 'Left Speaker', channel: 'left' as const, timestamp: 123,
+      };
+      for (const [id, peak] of [['rew-source', 70], ['second', 82]] as const) {
+        measurementStore.store(createMockMeasurement({
+          id, measurement_uuid: source.uuid,
+          parsed_file_metadata: { measurement_name: source.name },
+          frequency_response: {
+            frequencies_hz: [20, 100, 500], spl_db: [65, peak, 68], phase_degrees: [0, -20, -40],
+          },
+        }));
+      }
       const session = createSession();
       updateSession(session.session_id, {
         measurements: [
-          { uuid: 'different-uuid', name: 'Left Speaker', channel: 'left', timestamp: Date.now() },
+          { ...source, measurement_id: 'second' },
+          source,
+          { ...source, uuid: 'different-uuid' },
         ],
       });
 
-      const result = readHistoryResource(session.session_id);
-
-      expect(result.measurements).toHaveLength(1);
-      expect(result.measurements[0].summary).toBeDefined();
-      // Should find match via name
-      expect(result.measurements[0].summary.variance_40_200hz).toBe(5);
+      const { measurements } = readHistoryResource(session.session_id);
+      expect(measurements[0]).toMatchObject({
+        measurement_id: 'second', measurement_uuid: 'rew-source',
+        summary: { peak_spl_db: 82, frequency_range: [20, 500] },
+      });
+      expect(measurements[1].summary).toEqual({});
+      expect(measurements[2].summary).toEqual({});
     });
 
-    it('includes measurement summary when correlated by UUID', () => {
-      // Store a measurement in the measurement store with specific ID
-      const storedMeasurement = createMockMeasurement({
-        id: 'uuid-from-rew',
-        frequency_response: {
-          frequencies_hz: [20, 100, 500],
-          spl_db: [70, 82, 75],
-          phase_degrees: [0, -20, -40],
-        },
-      });
-      measurementStore.store(storedMeasurement);
-
-      // Create session with measurement that has matching UUID
+    it('keeps completed history readable after closing a session', () => {
       const session = createSession();
       updateSession(session.session_id, {
-        measurements: [
-          { uuid: 'uuid-from-rew', name: 'Test', channel: 'left', timestamp: Date.now() },
-        ],
+        measurements: [{ name: 'Subwoofer', channel: 'sub', timestamp: 321 }],
       });
-
-      const result = readHistoryResource(session.session_id);
-
-      expect(result.measurements).toHaveLength(1);
-      expect(result.measurements[0].measurement_id).toBe('uuid-from-rew');
-      expect(result.measurements[0].summary.peak_spl_db).toBe(82);
-      expect(result.measurements[0].summary.frequency_range).toEqual([20, 500]);
+      endSession(session.session_id);
+      expect(readHistoryResource(session.session_id).measurements).toMatchObject([
+        { channel: 'sub', timestamp: 321 },
+      ]);
     });
 
     it('returns empty summary when no store correlation found', () => {

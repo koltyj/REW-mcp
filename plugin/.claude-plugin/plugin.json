@@ -1,6 +1,6 @@
 {
   "name": "rew-mcp-toolkit",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "description": "Room acoustics analysis toolkit for audio engineers using the REW MCP server. Provides domain knowledge, guided workflows, measurement review, and workflow enforcement.",
   "author": {
     "name": "Kolton Jacobs",

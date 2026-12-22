@@ -6,6 +6,7 @@
 
 import { z } from 'zod';
 import { parseREWExport } from '../parser/index.js';
+import { MeasurementMetadataSchema } from '../store/metadata.js';
 import { measurementStore } from '../store/measurement.js';
 import { calculateQuickStats } from '../analysis/index.js';
 import type { StoredMeasurement, IngestResult, ToolResponse } from '../types/index.js';
@@ -14,12 +15,8 @@ import { tuiEventBus } from '../events/index.js';
 // Input schema
 export const IngestInputSchema = z.object({
   file_contents: z.string().min(1, 'File contents cannot be empty'),
-  metadata: z.object({
-    speaker_id: z.enum(['L', 'R', 'C', 'Sub', 'Combined', 'LFE', 'SL', 'SR', 'RL', 'RR']),
-    condition: z.string().regex(/^[a-zA-Z0-9_]+$/, 'Condition must be alphanumeric with underscores'),
-    mic_position_id: z.string().optional(),
-    notes: z.string().max(1000).optional()
-  })
+  measurement_uuid: z.string().min(1).optional().describe('Original REW UUID, if known'),
+  metadata: MeasurementMetadataSchema
 });
 
 export type IngestInput = z.infer<typeof IngestInputSchema>;
@@ -48,24 +45,11 @@ export async function executeIngest(input: IngestInput): Promise<ToolResponse<In
     // Generate ID and create stored measurement
     const id = measurementStore.generateId(validated.metadata);
     
-    // Calculate quick stats (if we have frequency response)
-    let quick_stats;
-    if (parsed.frequency_response.frequencies_hz.length > 0) {
-      quick_stats = calculateQuickStats(parsed.frequency_response);
-    } else {
-      // No frequency response, provide defaults
-      quick_stats = {
-        bass_avg_db: 0,
-        midrange_avg_db: 0,
-        treble_avg_db: 0,
-        variance_20_200hz_db: 0,
-        variance_200_2000hz_db: 0,
-        variance_2000_20000hz_db: 0
-      };
-    }
-    
+    const quick_stats = calculateQuickStats(parsed.frequency_response);
+
     const measurement: StoredMeasurement = {
       id,
+      measurement_uuid: validated.measurement_uuid,
       metadata: validated.metadata,
       timestamp: new Date().toISOString(),
       frequency_response: parsed.frequency_response,
@@ -76,7 +60,7 @@ export async function executeIngest(input: IngestInput): Promise<ToolResponse<In
     };
     
     // Store the measurement
-    measurementStore.store(measurement);
+    measurementStore.store(measurement, validated.file_contents);
     
     // Prepare result
     const hasFR = parsed.frequency_response.frequencies_hz.length > 0;

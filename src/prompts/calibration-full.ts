@@ -85,7 +85,7 @@ Between checkpoints, work autonomously:
 - Use the measurement session tool to track workflow state
 - Create session at start, update after each measurement
 - Access session state via session:// resources for context
-- Access recommendations via recommendations:// for tracking
+- Use rew_optimize_room with the captured measurements for placement guidance
 
 ### Scientific Method
 - Make ONE recommendation at a time

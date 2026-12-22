@@ -19,7 +19,7 @@ import { createSession, updateSession, clearAllSessions } from './session/index.
 // MSW server for mocking REW API
 const mswServer = setupServer();
 
-beforeAll(() => mswServer.listen({ onUnhandledRequest: 'warn' }));
+beforeAll(() => mswServer.listen({ onUnhandledRequest: 'error' }));
 afterEach(() => mswServer.resetHandlers());
 afterAll(() => mswServer.close());
 
@@ -122,8 +122,7 @@ describe('MCP Server Integration', () => {
   });
 
   describe('Error Propagation', () => {
-    it('should set isError: false when API connection fails gracefully', async () => {
-      // Connection failure is handled as successful tool execution with error status in data
+    it('reports a failed connection as an MCP tool error', async () => {
       mswServer.use(
         http.get('http://127.0.0.1:4735/version', () => {
           return HttpResponse.error();  // Network error
@@ -135,14 +134,13 @@ describe('MCP Server Integration', () => {
         arguments: {}
       });
 
-      // Tool executed successfully, but connection failed
-      expect(response.isError).toBe(false);
+      expect(response.isError).toBe(true);
       expect(response.content).toHaveLength(1);
       expect(response.content[0].type).toBe('text');
 
       const result = JSON.parse(response.content[0].text as string);
       expect(result.status).toBe('error');
-      expect(result.error_message).toBeDefined();
+      expect(result.data.error_message).toBeDefined();
     });
 
     it('should set isError: true when tool receives invalid input', async () => {
@@ -346,6 +344,55 @@ describe('MCP Server Integration', () => {
   });
 
   describe('Complete Tool Flows', () => {
+    it('binds an explicit endpoint only to the current call and rejects failed list refreshes', async () => {
+      const name = 'rew_api_list_measurements';
+      const { tools } = await mcpClient.listTools();
+      expect(tools.find(tool => tool.name === name)?.inputSchema.properties).toHaveProperty('connection');
+      for (const port of [14001, 14002]) {
+        const url = 'http://127.0.0.1:' + port;
+        mswServer.use(
+          http.get(url + '/version', () => HttpResponse.json({ message: '5.40 API 0.9.5' })),
+          http.get(url + '/doc.json', () => HttpResponse.json({ swagger: '2.0', paths: {} })),
+          http.get(url + '/measurements', () => HttpResponse.json([{ uuid: 'mic-' + port }])),
+          http.get(url + '/application/blocking', () => HttpResponse.json(false))
+        );
+      }
+      const connect = await mcpClient.callTool({ name: 'rew_api_connect', arguments: { port: 14001 } });
+      expect(connect.isError).toBe(false);
+      const scoped = await mcpClient.callTool({ name, arguments: { connection: { port: 14002 } } });
+      expect(scoped.content[0].text).toContain('mic-14002');
+      const normal = await mcpClient.callTool({ name, arguments: {} });
+      expect(normal.content[0].text).toContain('mic-14001');
+      mswServer.use(http.get('http://127.0.0.1:14001/measurements', () => new HttpResponse(null, { status: 500 })));
+      const fail = await mcpClient.callTool({ name, arguments: {} });
+      expect(fail.isError).toBe(true);
+      expect(fail.content[0].text).not.toContain('measurement_count');
+    });
+
+    it('keeps the generator and its original connection until Stop is confirmed', async () => {
+      const url = 'http://127.0.0.1:14003';
+      const commands: string[] = [];
+      mswServer.use(
+        http.get(url + '/version', () => HttpResponse.json({ message: '5.40 API 0.9.5' })),
+        http.get(url + '/doc.json', () => HttpResponse.json({ swagger: '2.0', paths: {} })),
+        http.get(url + '/measurements', () => HttpResponse.json([])),
+        http.get(url + '/application/blocking', () => HttpResponse.json(true)),
+        http.post(url + '/generator/command', async ({ request }) => {
+          commands.push((await request.json() as { command: string }).command);
+          return new HttpResponse(null, { status: commands.length === 2 ? 202 : 200 });
+        })
+      );
+      const name = 'rew_api_generator';
+      const start = await mcpClient.callTool({ name, arguments: { action: 'start', connection: { port: 14003 } } });
+      expect(start.isError).toBe(false);
+      const stop = () => mcpClient.callTool({ name, arguments: { action: 'stop' } });
+      expect((await stop()).isError).toBe(true);
+      const refused = await mcpClient.callTool({ name: 'rew_api_connect', arguments: { port: 14003 } });
+      expect(refused.isError).toBe(true);
+      expect((await stop()).isError).toBe(false);
+      expect(commands).toEqual(['Play', 'Stop', 'Stop']);
+    });
+
     it('should connect and list measurements successfully', async () => {
       mswServer.use(
         http.get('http://127.0.0.1:4735/version', () => {
@@ -589,7 +636,7 @@ describe('MCP Prompts and Resources Integration', () => {
         capabilities: {
           tools: { listChanged: true },
           prompts: { listChanged: true },
-          resources: { subscribe: true, listChanged: true },
+          resources: {},
           logging: {}
         }
       }
@@ -695,20 +742,20 @@ describe('MCP Prompts and Resources Integration', () => {
       expect(sessionResource?.uri).toBe(`session://${session.session_id}`);
     });
 
-    it('ListResourcesRequest returns empty when no sessions', async () => {
+    it('does not list sessions when only archived measurements exist', async () => {
       const { resources } = await mcpClient.listResources();
 
-      expect(resources).toHaveLength(0);
+      expect(resources.filter(resource => resource.uri.startsWith('session://'))).toHaveLength(0);
     });
 
-    it('ListResourceTemplatesRequest returns all 4 templates', async () => {
+    it('only advertises the three implemented resource templates', async () => {
       const { resourceTemplates } = await mcpClient.listResourceTemplates();
 
-      expect(resourceTemplates).toHaveLength(4);
+      expect(resourceTemplates).toHaveLength(3);
       const templates = resourceTemplates.map(t => t.uriTemplate);
       expect(templates).toContain('session://{session_id}');
       expect(templates).toContain('measurement://{measurement_id}');
-      expect(templates).toContain('recommendations://{session_id}');
+      expect(templates).not.toContain('recommendations://{session_id}');
       expect(templates).toContain('history://{session_id}');
     });
 

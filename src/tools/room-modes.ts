@@ -5,18 +5,19 @@
  */
 
 import { z } from 'zod';
+import { CaptureContextSchema } from '../store/metadata.js';
 import { measurementStore } from '../store/measurement.js';
 import {
   detectPeaks,
   detectNulls,
-  calculateTheoreticalModes,
-  correlatePeaksWithModes,
+  matchRoomModes,
   assessModeDistribution
 } from '../analysis/index.js';
 import type { ToolResponse, DetectedPeak, DetectedNull, TheoreticalMode } from '../types/index.js';
 
 // Input schema
 export const RoomModesInputSchema = z.object({
+  project_id: CaptureContextSchema.shape.project_id,
   measurement_id: z.string().min(1),
   room_dimensions_m: z.object({
     length: z.number().min(1).max(100),
@@ -67,7 +68,7 @@ export async function executeRoomModes(input: RoomModesInput): Promise<ToolRespo
     const validated = RoomModesInputSchema.parse(input);
     
     // Get measurement
-    const measurement = measurementStore.get(validated.measurement_id);
+    const measurement = measurementStore.get(validated.measurement_id, validated.project_id);
     if (!measurement) {
       return {
         status: 'error',
@@ -113,33 +114,16 @@ export async function executeRoomModes(input: RoomModesInput): Promise<ToolRespo
     let modeDistribution;
     
     if (validated.room_dimensions_m) {
-      theoreticalModes = calculateTheoreticalModes(
-        validated.room_dimensions_m,
-        freqRange[1]
-      );
-      
-      correlatedPeaks = correlatePeaksWithModes(peaks, theoreticalModes);
+      const matched = matchRoomModes(peaks, validated.room_dimensions_m, freqRange[1]);
+      theoreticalModes = matched.modes;
+      correlatedPeaks = matched.peaks;
       modeDistribution = assessModeDistribution(theoreticalModes);
-      
-      // Mark modes that were detected
-      for (const peak of correlatedPeaks) {
-        if (peak.mode_correlation) {
-          const mode = theoreticalModes.find(
-            m => Math.abs(m.frequency_hz - peak.mode_correlation!.theoretical_mode_hz) < 0.1
-          );
-          if (mode) {
-            mode.detected_in_measurement = true;
-            mode.matched_peak_hz = peak.frequency_hz;
-          }
-        }
-      }
     }
-    
+
     // Analyze results
     const modesCorrelated = correlatedPeaks.filter(p => p.mode_correlation).length;
     const glmAddressable = [...peaks, ...nulls].filter(p => p.glm_addressable).length;
-    const placementSensitive = peaks.filter(p => p.classification?.type.includes('Room mode')).length +
-                               nulls.filter(n => n.frequency_hz < 200).length;
+    const placementSensitive = modesCorrelated + nulls.filter(n => n.frequency_hz < 200).length;
     
     // Generate recommendations
     const primaryIssues: string[] = [];
@@ -153,7 +137,7 @@ export async function executeRoomModes(input: RoomModesInput): Promise<ToolRespo
     let priority = 1;
     
     // Significant peaks
-    const significantPeaks = peaks.filter(p => p.severity === 'significant');
+    const significantPeaks = correlatedPeaks.filter(p => p.severity === 'significant');
     if (significantPeaks.length > 0) {
       primaryIssues.push(`${significantPeaks.length} significant peak(s) detected`);
       for (const peak of significantPeaks.slice(0, 3)) {

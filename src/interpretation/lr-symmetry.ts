@@ -5,6 +5,7 @@
  * and imaging impact assessment (ANLZ-03).
  */
 
+import { bandStats, matchedResponses } from '../analysis/frequency-bands.js';
 import type { FrequencyResponseData, ConfidenceLevel, Severity } from '../types/index.js';
 
 export type SymmetryRating = 'excellent' | 'good' | 'fair' | 'poor';
@@ -14,6 +15,10 @@ export interface BandSymmetry {
   band_name: string;
   frequency_range_hz: [number, number];
   left_avg_db: number;
+  left_peak_to_peak_db: number;
+  right_peak_to_peak_db: number;
+  peak_to_peak_deviation_db: number;
+  matched_bins: number;
   left_variance_db: number;
   right_avg_db: number;
   right_variance_db: number;
@@ -41,40 +46,12 @@ export interface InterpretedResult<T> {
 }
 
 export interface LRSymmetryData {
-  overall_rating: SymmetryRating;
-  overall_imaging_impact: ImagingImpact;
-  asymmetry_score: number; // 0-1, lower is better
+  overall_rating: SymmetryRating | 'unavailable';
+  overall_imaging_impact: ImagingImpact | 'unavailable';
+  asymmetry_score: number | null;
+  unavailable_bands: string[];
   band_symmetry: BandSymmetry[];
   worst_band: BandSymmetry | null;
-}
-
-/**
- * Calculate average SPL and variance in a frequency band
- */
-function calculateBandStats(
-  frequencies: number[],
-  spl: number[],
-  minFreq: number,
-  maxFreq: number
-): { avg: number; variance: number } {
-  const values: number[] = [];
-
-  for (let i = 0; i < frequencies.length; i++) {
-    if (frequencies[i] >= minFreq && frequencies[i] <= maxFreq) {
-      values.push(spl[i]);
-    }
-  }
-
-  if (values.length === 0) {
-    return { avg: 0, variance: 0 };
-  }
-
-  const avg = values.reduce((a, b) => a + b, 0) / values.length;
-  const max = Math.max(...values);
-  const min = Math.min(...values);
-  const variance = max - min;
-
-  return { avg, variance };
 }
 
 /**
@@ -99,23 +76,23 @@ function rateSymmetry(levelDeviationDb: number): SymmetryRating {
 }
 
 /**
- * Assess imaging impact from level and variance deviations
+ * Assess imaging impact from level and range deviations
  *
  * Thresholds per RESEARCH.md:
- * - <1 dB level AND <2 dB variance = none
- * - <2 dB level AND <4 dB variance = minor
- * - <3 dB level AND <6 dB variance = moderate
+ * - <1 dB level AND <2 dB range = none
+ * - <2 dB level AND <4 dB range = minor
+ * - <3 dB level AND <6 dB range = moderate
  * - otherwise = significant
  */
 function assessImagingImpact(
   levelDeviationDb: number,
-  varianceDeviationDb: number
+  rangeDeviationDb: number
 ): ImagingImpact {
-  if (levelDeviationDb < 1 && varianceDeviationDb < 2) {
+  if (levelDeviationDb < 1 && rangeDeviationDb < 2) {
     return 'none';
-  } else if (levelDeviationDb < 2 && varianceDeviationDb < 4) {
+  } else if (levelDeviationDb < 2 && rangeDeviationDb < 4) {
     return 'minor';
-  } else if (levelDeviationDb < 3 && varianceDeviationDb < 6) {
+  } else if (levelDeviationDb < 3 && rangeDeviationDb < 6) {
     return 'moderate';
   } else {
     return 'significant';
@@ -141,6 +118,7 @@ function calculateDeviationPercentage(
  */
 function generateSummary(data: LRSymmetryData): string {
   const ratingDescription = {
+    unavailable: 'insufficient shared data',
     excellent: 'excellent L/R symmetry',
     good: 'good L/R symmetry with minor deviations',
     fair: 'fair L/R symmetry with noticeable deviations',
@@ -148,6 +126,7 @@ function generateSummary(data: LRSymmetryData): string {
   }[data.overall_rating];
 
   const imagingDescription = {
+    unavailable: 'unknown impact on stereo imaging',
     none: 'minimal impact on stereo imaging',
     minor: 'minor impact on stereo imaging',
     moderate: 'moderate impact on stereo imaging - image may shift or blur',
@@ -156,6 +135,9 @@ function generateSummary(data: LRSymmetryData): string {
 
   let summary = `Stereo measurements show ${ratingDescription}, with ${imagingDescription}.`;
 
+  if (data.unavailable_bands.length) {
+    summary += ` Insufficient shared data in ${data.unavailable_bands.join(', ')}.`;
+  }
   if (data.worst_band) {
     summary += ` Worst asymmetry in ${data.worst_band.band_name} band (${data.worst_band.level_deviation_db.toFixed(1)} dB deviation, ${data.worst_band.deviation_percentage.toFixed(1)}%).`;
   }
@@ -205,13 +187,13 @@ function generateRecommendations(data: LRSymmetryData): Recommendation[] {
 
   // Priority 4: Variance issues suggesting room treatment
   const highVarianceBands = data.band_symmetry.filter(
-    b => b.variance_deviation_db > 4 && b.imaging_impact !== 'none'
+    b => b.peak_to_peak_deviation_db > 4 && b.imaging_impact !== 'none'
   );
 
   if (highVarianceBands.length > 0) {
     recommendations.push({
-      action: `High variance asymmetry in ${highVarianceBands.map(b => b.band_name).join(', ')} - consider room treatment to reduce reflections`,
-      expected_impact: 'Symmetric room treatment can reduce variance deviation by 3-6 dB',
+      action: `Peak-to-peak ranges differ in ${highVarianceBands.map(b => b.band_name).join(', ')} - consider room treatment to reduce reflections`,
+      expected_impact: 'Symmetric room treatment can reduce the difference by 3-6 dB',
       priority: 4,
       fixability: 'treatment',
       category: 'lr_symmetry'
@@ -256,9 +238,9 @@ function determineSeverity(data: LRSymmetryData): Severity {
  * - >3 dB = poor
  *
  * Imaging impact thresholds:
- * - <1 dB level AND <2 dB variance = none
- * - <2 dB level AND <4 dB variance = minor
- * - <3 dB level AND <6 dB variance = moderate
+ * - <1 dB level AND <2 dB range = none
+ * - <2 dB level AND <4 dB range = minor
+ * - <3 dB level AND <6 dB range = moderate
  * - otherwise = significant
  */
 export function interpretLRSymmetry(
@@ -273,42 +255,36 @@ export function interpretLRSymmetry(
     { name: 'Treble', range: [6000, 20000] as [number, number] }
   ];
 
-  const bandSymmetry: BandSymmetry[] = bands.map(band => {
-    const leftStats = calculateBandStats(
-      left.frequencies_hz,
-      left.spl_db,
-      band.range[0],
-      band.range[1]
-    );
-
-    const rightStats = calculateBandStats(
-      right.frequencies_hz,
-      right.spl_db,
-      band.range[0],
-      band.range[1]
-    );
-
-    const levelDeviation = Math.abs(leftStats.avg - rightStats.avg);
-    const varianceDeviation = Math.abs(leftStats.variance - rightStats.variance);
-    const deviationPercentage = calculateDeviationPercentage(leftStats.avg, rightStats.avg);
-
-    const rating = rateSymmetry(levelDeviation);
-    const imagingImpact = assessImagingImpact(levelDeviation, varianceDeviation);
-
-    return {
+  const pair = matchedResponses(left, right);
+  const unavailable: string[] = [];
+  const bandSymmetry: BandSymmetry[] = [];
+  for (const band of bands) {
+    const a = bandStats(pair.left, ...band.range);
+    const b = bandStats(pair.right, ...band.range);
+    if (a.peakToPeak === null || b.peakToPeak === null || a.average === null || b.average === null) {
+      unavailable.push(band.name);
+      continue;
+    }
+    const levelDeviation = Math.abs(a.average - b.average);
+    const rangeDeviation = Math.abs(a.peakToPeak - b.peakToPeak);
+    bandSymmetry.push({
       band_name: band.name,
       frequency_range_hz: band.range,
-      left_avg_db: leftStats.avg,
-      left_variance_db: leftStats.variance,
-      right_avg_db: rightStats.avg,
-      right_variance_db: rightStats.variance,
+      matched_bins: a.count,
+      left_avg_db: a.average,
+      right_avg_db: b.average,
+      left_peak_to_peak_db: a.peakToPeak,
+      right_peak_to_peak_db: b.peakToPeak,
+      peak_to_peak_deviation_db: rangeDeviation,
+      left_variance_db: a.peakToPeak,
+      right_variance_db: b.peakToPeak,
       level_deviation_db: levelDeviation,
-      variance_deviation_db: varianceDeviation,
-      deviation_percentage: deviationPercentage,
-      rating,
-      imaging_impact: imagingImpact
-    };
-  });
+      variance_deviation_db: rangeDeviation,
+      deviation_percentage: calculateDeviationPercentage(a.average, b.average),
+      rating: rateSymmetry(levelDeviation),
+      imaging_impact: assessImagingImpact(levelDeviation, rangeDeviation)
+    });
+  }
 
   // Calculate overall rating (worst band drives overall)
   const ratings: SymmetryRating[] = ['excellent', 'good', 'fair', 'poor'];
@@ -334,13 +310,14 @@ export function interpretLRSymmetry(
 
   // Calculate asymmetry score (0-1, normalized from deviation percentage)
   const avgDeviationPercentage =
-    bandSymmetry.reduce((sum, b) => sum + b.deviation_percentage, 0) / bandSymmetry.length;
+    bandSymmetry.reduce((sum, b) => sum + b.deviation_percentage, 0) / Math.max(1, bandSymmetry.length);
   const asymmetryScore = Math.min(1, avgDeviationPercentage / 100);
 
   const data: LRSymmetryData = {
-    overall_rating: worstRating,
-    overall_imaging_impact: worstImpact,
-    asymmetry_score: asymmetryScore,
+    overall_rating: worstBand ? worstRating : 'unavailable',
+    overall_imaging_impact: worstBand ? worstImpact : 'unavailable',
+    asymmetry_score: worstBand ? asymmetryScore : null,
+    unavailable_bands: unavailable,
     band_symmetry: bandSymmetry,
     worst_band: worstBand
   };
@@ -349,11 +326,8 @@ export function interpretLRSymmetry(
   const recommendations = generateRecommendations(data);
   const severity = determineSeverity(data);
 
-  // Confidence is high if we have sufficient data points in all bands
-  const hasGoodCoverage = bandSymmetry.every(
-    b => left.frequencies_hz.filter(f => f >= b.frequency_range_hz[0] && f <= b.frequency_range_hz[1]).length > 10
-  );
-  const confidence: ConfidenceLevel = hasGoodCoverage ? 'high' : 'medium';
+  const confidence: ConfidenceLevel = !worstBand ? 'uncertain' : unavailable.length ? 'low'
+    : bandSymmetry.every(b => b.matched_bins > 10) ? 'high' : 'medium';
 
   return {
     data,

@@ -1,28 +1,19 @@
-/**
- * Success Criteria Evaluation
- *
- * Evaluates progress toward +-3dB target with zone-based classification.
- * Provides separate evaluations for smoothness, L/R balance, and sub integration.
- */
-
+import { bandStats, matchedResponses } from '../analysis/frequency-bands.js';
 import type { StoredMeasurement, FrequencyResponseData } from '../types/index.js';
 
-// ============================================================================
-// Types
-// ============================================================================
-
-export type SuccessZone = 'good' | 'acceptable' | 'needs_work';
+export type SuccessZone = 'good' | 'acceptable' | 'needs_work' | 'unavailable';
 
 export interface ZoneEvaluation {
   zone: SuccessZone;
-  variance_db: number;
+  peak_to_peak_db: number | null;
+  variance_db: number | null;
   target_db: number;
   message: string;
 }
 
 export interface BalanceEvaluation {
   zone: SuccessZone;
-  max_deviation_db: number;
+  max_deviation_db: number | null;
   target_db: number;
   message: string;
 }
@@ -43,27 +34,6 @@ export interface SuccessCriteriaOptions {
   subMeasurement?: StoredMeasurement;
 }
 
-// ============================================================================
-// Main Evaluation Function
-// ============================================================================
-
-/**
- * Evaluate success criteria with zone-based classification.
- *
- * Zone thresholds (per CONTEXT.md and RESEARCH.md):
- * - Smoothness (40-200 Hz variance):
- *   - good: <= 3 dB (+-3 dB target)
- *   - acceptable: <= 5 dB (+-4-5 dB)
- *   - needs_work: > 5 dB
- * - L/R Balance (max deviation):
- *   - good: <= 1 dB (excellent)
- *   - acceptable: <= 2 dB (good to fair)
- *   - needs_work: > 2 dB
- * - Sub Integration (40-100 Hz variance):
- *   - good: <= 4 dB
- *   - acceptable: <= 6 dB
- *   - needs_work: > 6 dB
- */
 export function evaluateSuccessCriteria(
   measurement: StoredMeasurement,
   options: SuccessCriteriaOptions = {}
@@ -71,16 +41,20 @@ export function evaluateSuccessCriteria(
   const { leftMeasurement, rightMeasurement, subMeasurement } = options;
 
   // Evaluate smoothness (primary metric)
-  const smoothness = evaluateSmoothness(measurement);
+  const smoothness = evaluateRange(measurement.frequency_response, 200, 3);
 
   // Evaluate L/R balance (if separate measurements provided)
   const lr_balance = evaluateLRBalance(leftMeasurement, rightMeasurement);
 
   // Evaluate sub integration (if sub measurement provided)
-  const sub_integration = evaluateSubIntegration(measurement, subMeasurement);
+  const crossover = subMeasurement
+    ? matchedResponses(measurement.frequency_response, subMeasurement.frequency_response).left
+    : measurement.frequency_response;
+  const sub_integration = evaluateRange(crossover, 100, 4);
 
   // Determine overall zone (worst of the three)
-  const overall_zone = getWorstZone([smoothness.zone, lr_balance.zone, sub_integration.zone]);
+  const overall_zone = smoothness.zone === 'unavailable' ? 'unavailable'
+    : getWorstZone([smoothness.zone, lr_balance.zone, sub_integration.zone]);
 
   // Determine if optimization should stop
   const should_stop = smoothness.zone === 'good';
@@ -106,28 +80,21 @@ export function evaluateSuccessCriteria(
 // Zone Evaluations
 // ============================================================================
 
-/**
- * Evaluate smoothness (40-200 Hz variance).
- */
-function evaluateSmoothness(measurement: StoredMeasurement): ZoneEvaluation {
-  const variance_db = calculateBandVariance(measurement.frequency_response, 40, 200);
-  const target_db = 3;
-
-  let zone: SuccessZone;
-  let message: string;
-
-  if (variance_db <= 3) {
-    zone = 'good';
-    message = "Within target (+-" + variance_db.toFixed(1) + " dB) - further gains will be marginal";
-  } else if (variance_db <= 5) {
-    zone = 'acceptable';
-    message = "Close to target (" + variance_db.toFixed(1) + " dB vs " + target_db + " dB goal) - improvement possible";
-  } else {
-    zone = 'needs_work';
-    message = variance_db.toFixed(1) + " dB variance - target is +-" + target_db + " dB";
+function evaluateRange(fr: FrequencyResponseData, endHz: number, target_db: number): ZoneEvaluation {
+  const range = bandStats(fr, 40, endHz).peakToPeak;
+  const values = { target_db, peak_to_peak_db: range, variance_db: range };
+  if (range === null) {
+    return { ...values, zone: 'unavailable', message: `Insufficient data between 40 and ${endHz} Hz.` };
   }
-
-  return { zone, variance_db, target_db, message };
+  const measured = `${range.toFixed(1)} dB peak-to-peak`;
+  if (range <= target_db) {
+    const message = endHz === 100 ? `Smooth crossover region at ${measured}.`
+      : `Within target at ${measured}. Further gains will be marginal.`;
+    return { ...values, zone: 'good', message };
+  }
+  const zone = range <= target_db + 2 ? 'acceptable' : 'needs_work';
+  const prefix = zone === 'acceptable' ? 'Close to target. ' : '';
+  return { ...values, zone, message: `${prefix}${measured}. The target is ${target_db} dB peak-to-peak.` };
 }
 
 /**
@@ -137,11 +104,10 @@ function evaluateLRBalance(
   leftMeasurement?: StoredMeasurement,
   rightMeasurement?: StoredMeasurement
 ): BalanceEvaluation {
-  // If measurements not provided, default to 'good' zone
   if (!leftMeasurement || !rightMeasurement) {
     return {
-      zone: 'good',
-      max_deviation_db: 0,
+      zone: 'unavailable',
+      max_deviation_db: null,
       target_db: 1,
       message: 'L/R measurements not provided - skipping balance evaluation'
     };
@@ -149,6 +115,9 @@ function evaluateLRBalance(
 
   const max_deviation_db = calculateLRDeviation(leftMeasurement, rightMeasurement);
   const target_db = 1;
+  if (max_deviation_db === null) {
+    return { zone: 'unavailable', max_deviation_db, target_db, message: 'Insufficient shared frequencies between 40 and 200 Hz.' };
+  }
 
   let zone: SuccessZone;
   let message: string;
@@ -167,87 +136,20 @@ function evaluateLRBalance(
   return { zone, max_deviation_db, target_db, message };
 }
 
-/**
- * Evaluate sub integration (40-100 Hz variance).
- */
-function evaluateSubIntegration(
-  measurement: StoredMeasurement,
-  _subMeasurement?: StoredMeasurement
-): ZoneEvaluation {
-  // If sub measurement not provided, use crossover region variance from main measurement
-  const variance_db = calculateBandVariance(measurement.frequency_response, 40, 100);
-  const target_db = 4;
-
-  let zone: SuccessZone;
-  let message: string;
-
-  if (variance_db <= 4) {
-    zone = 'good';
-    message = "Smooth crossover (" + variance_db.toFixed(1) + " dB variance) - within +-" + target_db + " dB target";
-  } else if (variance_db <= 6) {
-    zone = 'acceptable';
-    message = "Acceptable integration (" + variance_db.toFixed(1) + " dB vs " + target_db + " dB goal) - fine-tuning possible";
-  } else {
-    zone = 'needs_work';
-    message = variance_db.toFixed(1) + " dB variance in crossover region - target is +-" + target_db + " dB";
-  }
-
-  return { zone, variance_db, target_db, message };
-}
-
-// ============================================================================
-// Calculation Helpers
-// ============================================================================
-
-/**
- * Calculate variance (range) in frequency band.
- */
-function calculateBandVariance(fr: FrequencyResponseData, minHz: number, maxHz: number): number {
-  const { frequencies_hz, spl_db } = fr;
-  const values: number[] = [];
-
-  for (let i = 0; i < frequencies_hz.length; i++) {
-    if (frequencies_hz[i] >= minHz && frequencies_hz[i] <= maxHz) {
-      values.push(spl_db[i]);
-    }
-  }
-
-  if (values.length === 0) return 0;
-
-  const maxVal = Math.max(...values);
-  const minVal = Math.min(...values);
-
-  return maxVal - minVal;
-}
-
-/**
- * Calculate maximum L/R deviation in bass region.
- */
-function calculateLRDeviation(
+export function calculateLRDeviation(
   leftMeasurement: StoredMeasurement,
   rightMeasurement: StoredMeasurement
-): number {
-  const { frequencies_hz: leftFreqs, spl_db: leftSpl } = leftMeasurement.frequency_response;
-  const { frequencies_hz: rightFreqs, spl_db: rightSpl } = rightMeasurement.frequency_response;
-
+): number | null {
+  const { left, right } = matchedResponses(leftMeasurement.frequency_response, rightMeasurement.frequency_response);
   let maxDeviation = 0;
-
-  // Compare in 40-200 Hz range
-  for (let i = 0; i < leftFreqs.length; i++) {
-    const freq = leftFreqs[i];
-    if (freq < 40 || freq > 200) continue;
-
-    // Find matching frequency in right measurement
-    const rightIndex = rightFreqs.findIndex(f => Math.abs(f - freq) < 1);
-    if (rightIndex === -1) continue;
-
-    const deviation = Math.abs(leftSpl[i] - rightSpl[rightIndex]);
-    if (deviation > maxDeviation) {
-      maxDeviation = deviation;
-    }
+  let count = 0;
+  for (let i = 0; i < left.frequencies_hz.length; i++) {
+    const frequency = left.frequencies_hz[i];
+    if (frequency < 40 || frequency > 200) continue;
+    count++;
+    maxDeviation = Math.max(maxDeviation, Math.abs(left.spl_db[i] - right.spl_db[i]));
   }
-
-  return maxDeviation;
+  return count < 2 ? null : maxDeviation;
 }
 
 // ============================================================================
@@ -275,9 +177,7 @@ function generateProgressSummary(
 
   parts.push("Smoothness: " + capitalizeFirstLetter(smoothness.zone.replace('_', ' ')));
 
-  if (lr_balance.max_deviation_db > 0) {
-    parts.push("L/R Balance: " + capitalizeFirstLetter(lr_balance.zone.replace('_', ' ')));
-  }
+  parts.push("L/R Balance: " + capitalizeFirstLetter(lr_balance.zone.replace('_', ' ')));
 
   parts.push("Sub: " + capitalizeFirstLetter(sub_integration.zone.replace('_', ' ')));
 
@@ -291,8 +191,7 @@ function generateLimitationNote(
   smoothness: ZoneEvaluation,
   measurement: StoredMeasurement
 ): string | undefined {
-  // If smoothness is still 'needs_work' with high variance, note potential limitation
-  if (smoothness.zone === 'needs_work' && smoothness.variance_db > 8) {
+  if (smoothness.zone === 'needs_work' && smoothness.peak_to_peak_db !== null && smoothness.peak_to_peak_db > 8) {
     // Check for persistent issues in frequency response
     const { frequencies_hz, spl_db } = measurement.frequency_response;
 
@@ -315,7 +214,7 @@ function generateLimitationNote(
     }
 
     if (worstDeviation > 10) {
-      return "Target +-3dB may not be achievable without treatment at " + worstFrequency.toFixed(0) + " Hz";
+      return "A 3 dB peak-to-peak target may not be achievable without treatment at " + worstFrequency.toFixed(0) + " Hz";
     }
   }
 

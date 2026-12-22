@@ -9,7 +9,7 @@
 [![Node.js](https://img.shields.io/badge/node-%3E%3D20-brightgreen?style=flat-square&logo=node.js)](https://nodejs.org)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.0+-blue?style=flat-square&logo=typescript)](https://www.typescriptlang.org/)
 [![CI](https://img.shields.io/github/actions/workflow/status/koltyj/rew-mcp/ci.yml?style=flat-square&label=CI)](https://github.com/koltyj/rew-mcp/actions)
-[![Tests](https://img.shields.io/badge/tests-884_passing-brightgreen?style=flat-square)](https://github.com/koltyj/rew-mcp/actions)
+[![Tests](https://img.shields.io/badge/tests-1048_passing-brightgreen?style=flat-square)](https://github.com/koltyj/rew-mcp/actions)
 
 A [Model Context Protocol](https://modelcontextprotocol.io) server that connects Claude to [Room EQ Wizard](https://www.roomeqwizard.com), turning raw measurements into actionable acoustics guidance.
 
@@ -36,6 +36,12 @@ REW MCP Server lets an LLM control Room EQ Wizard, analyze your measurements, an
 - **27 MCP tools** — Full programmatic control of REW's API: measurements, signal generator, SPL meter, RTA, EQ, and more
 
 ---
+
+## Upgrading from 1.0
+
+Tool names now use underscores. Change `rew.api_connect` to `rew_api_connect` and update any tool allowlists. Refresh the tool list in your MCP client. Use `measurement_id` from a saved capture for analysis. The original REW UUID still identifies the live source.
+
+The server now keeps captures, original text exports and session metadata on disk. See [archive settings](docs/resources.md) before collecting measurements on a shared computer.
 
 ## Getting Started
 
@@ -143,6 +149,12 @@ Claude: Connects to REW → checks your mic levels → calibrates to 85 dB SPL
 
 ### REW API Control
 
+Pass `connection: {}` to an API tool to use local REW on port 4735 for one call. Pass `connection: { host, port, timeout_ms }` to override those defaults. You can still call `rew_api_connect` to keep a default connection for this stdio process.
+
+The local archive defaults to `~/.rew-mcp`. Set `REW_MCP_DATA_DIR` to choose a private archive directory. Use the returned `measurement_id` for analysis and the source UUID for requests to REW. Give captures a `project_id` to keep comparisons within one studio. [Resources](docs/resources.md) lists the stored metadata and originals.
+
+One server process runs one REW operation at a time. Use one controller per REW instance. A sweep requires a named, verifiable Java output and a unique new measurement. An ambiguous result halts the sequence. Before playback, verify speaker wiring, microphone calibration and monitor gain. Stop the generator directly in REW if a stop request fails or the server loses contact.
+
 | Tool | What it does |
 |------|-------------|
 | `rew_api_connect` | Connect to REW's REST API |
@@ -151,9 +163,9 @@ Claude: Connects to REW → checks your mic levels → calibrates to 85 dB SPL
 | `rew_api_calibrate_spl` | Semi-automated SPL calibration to target level |
 | `rew_api_measure` | Trigger sweeps, SPL readings, or configure measurement |
 | `rew_api_measure_workflow` | Orchestrated setup + level check + calibration + measurement |
-| `rew_api_measurement_session` | Stateful L/R/Sub measurement sequence |
+| `rew_api_measurement_session` | Resume a saved L/R/Sub sequence by session ID |
 | `rew_api_generator` | Signal generator: pink noise, sweeps, tones |
-| `rew_api_spl_meter` | Live SPL metering (A/C/Z weighting, Slow/Fast/Impulse) |
+| `rew_api_spl_meter` | Live SPL metering with A/C/Z weighting and Slow/Fast filters |
 | `rew_api_rta` | Real-time analyzer control and capture |
 | `rew_api_list_measurements` | List loaded measurements |
 | `rew_api_get_measurement` | Fetch measurement data by UUID |
@@ -184,7 +196,6 @@ Claude: Connects to REW → checks your mic levels → calibrates to 85 dB SPL
 |--------------|-------------|
 | `session://{session_id}` | Session state, step, and captured measurements |
 | `measurement://{measurement_id}` | Stored frequency response data and metadata |
-| `recommendations://{session_id}` | Active optimization recommendations |
 | `history://{session_id}` | Measurement history and summaries |
 
 </details>
@@ -244,7 +255,7 @@ See [`plugin/README.md`](plugin/README.md) for full details.
 ```bash
 npm install          # Install dependencies
 npm run build        # Build TypeScript
-npm test             # Run tests (884 passing)
+npm test             # Run tests
 npm run test:coverage # With coverage report
 npm run lint         # ESLint
 npm run dev          # Watch mode

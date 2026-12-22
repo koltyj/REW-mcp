@@ -41,11 +41,11 @@ This tool provides end-to-end measurement workflow automation. It handles:
       "type": "object",
       "properties": {
         "name": { "type": "string" },
-        "level_dbfs": { "type": "number", "default": -12 },
+        "level_dbfs": { "type": "number", "minimum": -60, "maximum": -12 },
         "start_freq_hz": { "type": "number", "default": 20 },
         "end_freq_hz": { "type": "number", "default": 20000 },
         "target_spl_db": { "type": "number", "minimum": 60, "maximum": 80 },
-        "output_channel": { "type": "string", "enum": ["left", "right", "both"] }
+        "output_channel": { "type": "string", "enum": ["left", "right", "both", "sub"] }
       }
     },
     "sequence": {
@@ -82,16 +82,16 @@ Configure audio devices for measurement. Auto-detects measurement microphones if
 Verify signal chain levels before measurement. Generates pink noise and checks for clipping.
 
 ### calibrate_level
-Adjust pink noise to the target SPL using a running, calibrated REW SPL meter (meter 1). Confirm output routing and turn down your physical monitor gain first; a dBFS cap is not an acoustic safety guarantee. The routine starts at -30 dBFS, allows rises of at most 3 dB per step and never requests more than -20 dBFS. It verifies the generator level and a final meter reading within 2 dB of the target; a missing or out-of-tolerance reading is not success. It attempts Stop on exit, including failures. If REW does not acknowledge Stop, stop playback or mute the output yourself.
+Adjust pink noise to the target SPL using a running, calibrated REW SPL meter (meter 1). Confirm output routing and turn down your physical monitor gain first; a dBFS cap is not an acoustic safety guarantee. The routine starts at -30 dBFS or quieter. Each increase is at most 3 dB and the ceiling is -20 dBFS. The workflow requests Stop after eight seconds at most. It verifies the generator level and a final meter reading within 2 dB of the target; a missing or out-of-tolerance reading is not success. It attempts Stop on exit, including failures. If REW does not acknowledge Stop, stop playback or mute the output yourself.
 
 ### measure
-Execute a single sweep and check that exactly one new REW measurement ID appeared. Automated sweeps use the output currently selected in REW; `output_channel` is a manual-fallback hint, not a routing command.
+Select a named Java output with `measurement.output_channel`. If omitted, the current output must be recognizable. The server reads the route back before the sweep and verifies one new UUID after a completed command. It rejects a level above the current measurement setting. It restores the prior route after a confirmed stop or completion. Verify that the physical speakers match the labels in REW.
 
 ### measure_sequence
-Execute multiple sweeps using the output already selected in REW. The sequence stops on ambiguous/missing readback or if REW requires a Pro licence. For distinct speaker outputs, select and confirm the output separately in REW before each measurement.
+The default sequence measures left and then right. Custom sequences require an output per step or an explicit shared output. A failed step stops the sequence and returns the confirmed captures so far.
 
 ### read_manual_measurement
-Without a Pro licence, a rejected workflow sweep returns `baseline_measurement_ids`. Keep the same REW session open and manually run exactly one sweep, then pass the returned baseline unchanged with `action: "read_manual_measurement"`. This action only reads the measurement list; it never starts a sweep. If there are zero or multiple new IDs, it cannot verify which measurement is yours. Use the measurement list and select the exact UUID instead of guessing or rerunning the automated request. Verify the channel and measurement settings in REW; the ID comparison does not verify either.
+A sweep rejected for lack of a Pro licence returns `data.baseline_measurement_ids` in the tool error. Keep the same REW session open and manually run exactly one sweep, then pass the returned baseline unchanged with `action: "read_manual_measurement"`. This action only reads the measurement list; it never starts a sweep. If there are zero or multiple new IDs, it cannot verify which measurement is yours. Use the measurement list and select the exact UUID instead of guessing or rerunning the automated request. Verify the channel and measurement settings in REW; the ID comparison does not verify either.
 
 ## Complete Workflow Example
 
@@ -115,7 +115,7 @@ await rew_api_measure_workflow({
 // 4. Check levels before measuring
 await rew_api_measure_workflow({
   action: "check_levels",
-  measurement: { level_dbfs: -12 }
+  measurement: { output_channel: "left" }
 });
 
 // 5. Execute measurement
@@ -123,7 +123,7 @@ await rew_api_measure_workflow({
   action: "measure",
   measurement: {
     name: "Left Speaker - Listening Position",
-    level_dbfs: -12,
+    output_channel: "left",
     start_freq_hz: 20,
     end_freq_hz: 20000
   }
@@ -132,11 +132,11 @@ await rew_api_measure_workflow({
 // 6. Or execute a sequence
 await rew_api_measure_workflow({
   action: "measure_sequence",
-  measurement: { level_dbfs: -12 },
+  measurement: { output_channel: "left" },
   sequence: {
     measurements: [
-      { name: "Repeated Sweep 1" },
-      { name: "Repeated Sweep 2" }
+      { name: "Left", output_channel: "left" },
+      { name: "Right", output_channel: "right" }
     ],
     delay_between_ms: 3000
   }
@@ -160,7 +160,7 @@ await rew_api_measure_workflow({
     "blocking_mode": true,
     "current_level_dbfs": -12,
     "measurement_count": 2,
-    "pro_features": true,
+    "pro_features": false,
     "mic_calibrated": true,
     "cal_sensitivity_db": -18.5
   }

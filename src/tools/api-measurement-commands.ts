@@ -15,14 +15,14 @@ export const ApiMeasurementCommandsInputSchema = z.object({
   action: z.enum(['list_commands', 'execute'])
     .describe('Action to perform'),
 
-  measurement_uuid: z.string()
+  measurement_uuid: z.string().uuid()
     .describe('UUID of the measurement'),
 
   command: z.string().optional()
     .describe('Command to execute (for execute action)'),
 
-  parameters: z.array(z.string()).optional()
-    .describe('Parameters for the command (for execute action)')
+  parameters: z.record(z.string().min(1), z.string()).optional()
+    .describe('Named REW parameters. For Smooth use {"smoothing":"1/12"}.')
 });
 
 export type ApiMeasurementCommandsInput = z.infer<typeof ApiMeasurementCommandsInputSchema>;
@@ -34,6 +34,7 @@ export interface ApiMeasurementCommandsResult {
   measurement_uuid: string;
   available_commands?: string[];
   command_result?: unknown;
+  pending?: boolean;
 }
 
 /**
@@ -90,7 +91,8 @@ export async function executeApiMeasurementCommands(input: ApiMeasurementCommand
           data: {
             action: 'execute',
             success: result.success,
-            message: result.success
+            pending: result.status === 202,
+            message: result.status === 202 ? 'REW accepted the command. Completion is unconfirmed.' : result.success
               ? `Command "${validated.command}" executed successfully`
               : `Command "${validated.command}" failed: HTTP ${result.status}`,
             measurement_uuid: validated.measurement_uuid,

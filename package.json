@@ -1,6 +1,6 @@
 {
   "name": "rew-mcp",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "description": "MCP server for Room EQ Wizard measurement analysis. Enables AI-assisted speaker placement decisions and validation of Genelec GLM calibration.",
   "type": "module",
   "mcpName": "io.github.koltyj/rew-mcp",
@@ -21,6 +21,7 @@
     "docs/references.md",
     "docs/resources.md",
     "docs/tools",
+    "!docs/tools/analyze-sub-integration.md",
     "CHANGELOG.md",
     "CODE_OF_CONDUCT.md",
     "CONTRIBUTING.md",

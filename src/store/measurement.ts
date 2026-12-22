@@ -1,121 +1,94 @@
-/**
- * In-memory Measurement Store
- * 
- * Stores parsed REW measurements for analysis operations.
- */
-
+import { randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import type { StoredMeasurement, MeasurementMetadata } from '../types/index.js';
+import { clearTestData, dataRoot, writeJson } from './local-files.js';
+
+const captures = join(dataRoot, 'captures');
+const validId = /^[a-zA-Z0-9_-]{1,180}$/;
+
+type Manifest = Pick<StoredMeasurement, 'id' | 'metadata' | 'measurement_uuid' | 'timestamp'> & {
+  data_type: 'combined' | 'frequency_response' | 'impulse_response';
+  frequency_range_hz: [number, number];
+};
 
 class MeasurementStore {
-  private measurements: Map<string, StoredMeasurement> = new Map();
-
-  /**
-   * Generate a unique measurement ID from metadata
-   */
   generateId(metadata: MeasurementMetadata): string {
-    const base = `${metadata.speaker_id}_${metadata.condition}`;
-    const sanitized = base.replace(/[^a-zA-Z0-9_]/g, '_').toLowerCase();
-    
-    // If ID exists, append a counter
-    let id = sanitized;
-    let counter = 1;
-    while (this.measurements.has(id)) {
-      id = `${sanitized}_${counter}`;
-      counter++;
+    const prefix = `${metadata.speaker_id}_${metadata.condition}`.replace(/[^a-zA-Z0-9_]/g, '_').toLowerCase();
+    return `${prefix.slice(0, 100)}_${randomUUID()}`;
+  }
+
+  store(measurement: StoredMeasurement, originalExport?: string): void {
+    const { id, metadata, measurement_uuid, timestamp, frequency_response, impulse_response } = measurement;
+    if (!validId.test(id)) throw new Error('Invalid capture ID');
+    const frequencies = frequency_response.frequencies_hz;
+    const manifest: Manifest = {
+      id, metadata, measurement_uuid, timestamp,
+      data_type: !impulse_response ? 'frequency_response' : frequencies.length ? 'combined' : 'impulse_response',
+      frequency_range_hz: frequencies.length ? [frequencies[0], frequencies[frequencies.length - 1]] : [0, 0],
+    };
+
+    mkdirSync(captures, { recursive: true, mode: 0o700 });
+    const staging = mkdtempSync(join(captures, '.pending-'));
+    try {
+      writeJson(join(staging, 'manifest.json'), manifest);
+      writeJson(join(staging, 'measurement.json'), measurement);
+      if (originalExport !== undefined) {
+        writeFileSync(join(staging, 'original.txt'), originalExport, { flag: 'wx', mode: 0o600 });
+      }
+      renameSync(staging, join(captures, id));
+    } catch (error) {
+      rmSync(staging, { recursive: true, force: true });
+      throw error;
     }
-    
-    return id;
   }
 
-  /**
-   * Store a measurement
-   */
-  store(measurement: StoredMeasurement): void {
-    this.measurements.set(measurement.id, measurement);
+  get(id: string, projectId?: string): StoredMeasurement | undefined {
+    if (!this.has(id)) return undefined;
+    const measurement = JSON.parse(readFileSync(join(captures, id, 'measurement.json'), 'utf8')) as StoredMeasurement;
+    if (measurement.id !== id) throw new Error(`Capture ID mismatch for ${id}`);
+    if (projectId !== undefined && measurement.metadata.project_id !== projectId) return undefined;
+    return measurement;
   }
 
-  /**
-   * Get a measurement by ID
-   */
-  get(id: string): StoredMeasurement | undefined {
-    return this.measurements.get(id);
-  }
-
-  /**
-   * Check if a measurement exists
-   */
   has(id: string): boolean {
-    return this.measurements.has(id);
+    return validId.test(id) && existsSync(join(captures, id, 'measurement.json'));
   }
 
-  /**
-   * Get all measurements
-   */
   getAll(): StoredMeasurement[] {
-    return Array.from(this.measurements.values());
+    return this.ids().map(id => this.get(id)!);
   }
 
-  /**
-   * Get measurements by speaker ID
-   */
   getBySpeaker(speakerId: string): StoredMeasurement[] {
     return this.getAll().filter(m => m.metadata.speaker_id === speakerId);
   }
 
-  /**
-   * Get measurements by condition
-   */
   getByCondition(condition: string): StoredMeasurement[] {
     return this.getAll().filter(m => m.metadata.condition === condition);
   }
 
-  /**
-   * List all measurement IDs with basic info
-   */
-  list(): Array<{
-    id: string;
-    speaker_id: string;
-    condition: string;
-    timestamp: string;
-    data_type: string;
-    frequency_range_hz: [number, number];
-  }> {
-    return this.getAll().map(m => ({
-      id: m.id,
-      speaker_id: m.metadata.speaker_id,
-      condition: m.metadata.condition,
-      timestamp: m.timestamp,
-      data_type: m.impulse_response ? 'combined' : 'frequency_response',
-      frequency_range_hz: m.frequency_response.frequencies_hz.length > 0
-        ? [
-            m.frequency_response.frequencies_hz[0],
-            m.frequency_response.frequencies_hz[m.frequency_response.frequencies_hz.length - 1]
-          ] as [number, number]
-        : [0, 0]
-    }));
+  private ids(): string[] {
+    if (!existsSync(captures)) return [];
+    return readdirSync(captures, { withFileTypes: true })
+      .filter(entry => entry.isDirectory() && validId.test(entry.name))
+      .map(entry => entry.name);
   }
 
-  /**
-   * Delete a measurement
-   */
-  delete(id: string): boolean {
-    return this.measurements.delete(id);
+  list(): Array<Manifest & Pick<MeasurementMetadata, 'speaker_id' | 'condition'>> {
+    return this.ids().map(id => {
+      const manifest = JSON.parse(readFileSync(join(captures, id, 'manifest.json'), 'utf8')) as Manifest;
+      if (manifest.id !== id) throw new Error(`Capture manifest ID mismatch for ${id}`);
+      return { ...manifest, speaker_id: manifest.metadata.speaker_id, condition: manifest.metadata.condition };
+    });
   }
 
-  /**
-   * Clear all measurements
-   */
   clear(): void {
-    this.measurements.clear();
+    clearTestData('captures');
   }
 
-  /**
-   * Get count of stored measurements
-   */
   get count(): number {
-    return this.measurements.size;
+    return this.ids().length;
   }
 }
 
-// Export singleton instance
 export const measurementStore = new MeasurementStore();

@@ -1,9 +1,3 @@
-/**
- * Unit tests for api-measure tool handler
- *
- * Tests all action branches (status, configure, sweep, spl, cancel) and error paths.
- */
-
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { executeApiMeasure } from './api-measure.js';
 import { REWApiError } from '../api/rew-api-error.js';
@@ -208,160 +202,8 @@ describe('executeApiMeasure', () => {
         }
       });
 
-      expect(result.status).toBe('success');
-      expect(result.data?.message).toContain('Level: failed');
-    });
-  });
-
-  describe('sweep action', () => {
-    beforeEach(() => {
-      mockGetActiveApiClient.mockReturnValue(mockClient as any);
-    });
-
-    it('should apply config before sweep when provided', async () => {
-      mockClient.setMeasureLevel.mockResolvedValue(true);
-      mockClient.setMeasureNotes.mockResolvedValue(true);
-      mockClient.setSweepConfig.mockResolvedValue(true);
-      mockClient.executeMeasureCommand.mockResolvedValue({
-        success: true,
-        status: 200
-      });
-
-      const result = await executeApiMeasure({
-        action: 'sweep',
-        config: {
-          level_db: -12,
-          notes: 'Pre-config sweep',
-          start_freq_hz: 30, end_freq_hz: 18000, sweep_length: '256k'
-        }
-      });
-
-      expect(mockClient.setMeasureLevel).toHaveBeenCalledWith(-12, 'dBFS');
-      expect(mockClient.setSweepConfig).toHaveBeenCalledWith({ startFrequency: 30, endFrequency: 18000, length: '256k' });
-      expect(mockClient.setMeasureNotes).toHaveBeenCalledWith('Pre-config sweep');
-      expect(mockClient.executeMeasureCommand).toHaveBeenCalledWith('Measure');
-      expect(result.status).toBe('success');
-      expect(result.data?.success).toBe(true);
-    });
-
-    it('does not trigger a sweep when the requested settings are rejected', async () => {
-      mockClient.setSweepConfig.mockResolvedValueOnce(false);
-      const result = await executeApiMeasure({ action: 'sweep', config: { start_freq_hz: 30 } });
-      expect(result.data?.success).toBe(false);
-      expect(mockClient.executeMeasureCommand).not.toHaveBeenCalled();
-    });
-
-    it('should return success with async message on 202 status', async () => {
-      mockClient.executeMeasureCommand.mockResolvedValue({
-        success: true,
-        status: 202
-      });
-
-      const result = await executeApiMeasure({
-        action: 'sweep'
-      });
-
-      expect(result.status).toBe('success');
-      expect(result.data?.success).toBe(true);
-      expect(result.data?.message).toContain('asynchronously');
-    });
-
-    it('should return success with completed message on 200 status', async () => {
-      mockClient.executeMeasureCommand.mockResolvedValue({
-        success: true,
-        status: 200
-      });
-
-      const result = await executeApiMeasure({
-        action: 'sweep'
-      });
-
-      expect(result.status).toBe('success');
-      expect(result.data?.success).toBe(true);
-      expect(result.data?.message).toContain('completed');
-    });
-
-    it('should return manual-measure guidance when a Pro licence is required', async () => {
-      mockClient.executeMeasureCommand.mockResolvedValue({
-        success: false,
-        status: 401,
-        proLicenseRequired: true,
-        message: 'A Pro upgrade license is required for this action'
-      });
-      mockClient.getSweepConfig.mockResolvedValue({
-        startFrequency: 20,
-        endFrequency: 20000,
-        length: '128k'
-      });
-
-      const result = await executeApiMeasure({
-        action: 'sweep',
-        config: { level_db: -12 }
-      });
-
-      expect(result.status).toBe('success');
-      expect(result.data?.success).toBe(false);
-      expect(result.data?.pro_license_required).toBe(true);
-      // Actionable fallback: measure manually, then continue.
-      expect(result.data?.message).toContain('manually');
-      expect(result.data?.message).toContain('continue');
-      // Relays the concrete settings for the manual measurement.
-      expect(result.data?.message).toContain('-12 dBFS');
-      expect(result.data?.message).toContain('20000 Hz');
-    });
-
-    it('should handle sweep failure with generic message', async () => {
-      mockClient.executeMeasureCommand.mockResolvedValue({
-        success: false,
-        status: 500
-      });
-
-      const result = await executeApiMeasure({
-        action: 'sweep'
-      });
-
-      expect(result.status).toBe('success');
-      expect(result.data?.success).toBe(false);
-      expect(result.data?.message).toContain('HTTP 500');
-      expect(result.data?.pro_license_required).toBeFalsy();
-    });
-  });
-
-  describe('spl action', () => {
-    beforeEach(() => {
-      mockGetActiveApiClient.mockReturnValue(mockClient as any);
-    });
-
-    it('should call executeMeasureCommand with SPL on success', async () => {
-      mockClient.executeMeasureCommand.mockResolvedValue({
-        success: true,
-        status: 200
-      });
-
-      const result = await executeApiMeasure({
-        action: 'spl'
-      });
-
-      expect(mockClient.executeMeasureCommand).toHaveBeenCalledWith('SPL');
-      expect(result.status).toBe('success');
-      expect(result.data?.success).toBe(true);
-      expect(result.data?.message).toContain('SPL measurement started');
-    });
-
-    it('should return failure when SPL command fails', async () => {
-      mockClient.executeMeasureCommand.mockResolvedValue({
-        success: false,
-        status: 500
-      });
-
-      const result = await executeApiMeasure({
-        action: 'spl'
-      });
-
-      expect(result.status).toBe('success');
-      expect(result.data?.success).toBe(false);
-      expect(result.data?.message).toContain('SPL measurement failed');
-      expect(result.data?.message).toContain('HTTP 500');
+      expect(result.status).toBe('error');
+      expect(result.message).toContain('Level: failed');
     });
   });
 
@@ -396,9 +238,8 @@ describe('executeApiMeasure', () => {
         action: 'cancel'
       });
 
-      expect(result.status).toBe('success');
-      expect(result.data?.success).toBe(false);
-      expect(result.data?.message).toContain('No measurement to cancel');
+      expect(result.status).toBe('error');
+      expect(result.message).toContain('did not confirm cancellation');
     });
   });
 

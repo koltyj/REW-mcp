@@ -5,7 +5,7 @@
  * Reference: https://www.roomeqwizard.com/help/help_en-GB/html/api.html
  */
 
-import { decodeREWFloatArray, encodeREWFloatArray } from './base64-decoder.js';
+import { decodeREWFloatArray, encodeREWFloatArray, isValidREWBase64 } from './base64-decoder.js';
 import type { FrequencyResponseData, ImpulseResponseData, GroupDelayData, DistortionData, WaterfallData } from '../types/index.js';
 import { REWApiError } from './rew-api-error.js';
 import {
@@ -110,6 +110,7 @@ export interface ConnectionStatus {
   api_capabilities: {
     pro_features: boolean;
     blocking_mode: boolean;
+    blocking_enabled?: boolean;
   };
   error_message?: string;
 }
@@ -197,6 +198,24 @@ export class REWApiClient {
   private config: REWApiConfig;
   private connected: boolean = false;
   private baseUrl: string;
+  private paths?: Record<string, Record<string, unknown>>;
+  private legacyMeter?: boolean;
+
+  supportsPath(path: string, method: 'get' | 'post' | 'put' = 'get'): boolean | undefined {
+    if (!this.paths) return undefined;
+    const parts = path.split('/');
+    const key = Object.hasOwn(this.paths, path) ? path : Object.keys(this.paths).find(template => {
+      const segments = template.split('/');
+      return segments.length === parts.length && segments.every((part, i) =>
+        part === parts[i] || (/^\{[^}]+\}$/.test(part) && !!parts[i]));
+    });
+    return !!key && !!this.paths[key]?.[method];
+  }
+
+  get endpoint(): string {
+    return this.baseUrl;
+  }
+
 
   constructor(config?: Partial<REWApiConfig>) {
     this.config = {
@@ -410,7 +429,11 @@ export class REWApiClient {
       // Hard-fail on an unexpected shape rather than silently reporting 0 measurements:
       // a non-null primitive body means the response contract is not what we understand
       // (most likely an incompatible REW API version).
-      if (measurementData !== null && measurementData !== undefined && !measurementIsObject) {
+      if (!measurementIsObject || Object.values(measurementData).some((entry: unknown) => {
+        const item = entry as { uuid?: unknown; id?: unknown } | null;
+        const id = item?.uuid ?? item?.id;
+        return typeof id !== 'string' || !id.trim();
+      })) {
         return {
           connected: false,
           api_version: apiVersion,
@@ -449,7 +472,8 @@ export class REWApiClient {
         measurements_available: measurementCount,
         api_capabilities: {
           pro_features: hasProFeatures,
-          blocking_mode: hasBlocking
+          blocking_mode: hasBlocking,
+          blocking_enabled: hasBlocking && typeof blockingResponse.data === 'boolean' ? blockingResponse.data : undefined
         }
       };
     } catch (error) {
@@ -507,9 +531,21 @@ export class REWApiClient {
 
     // Server is up; check whether the OpenAPI document is also available (diagnostic only)
     const docResponse = await this.request('GET', '/doc.json');
+    const doc = docResponse.data as {
+      openapi?: string;
+      swagger?: string;
+      definitions?: { SPLMeterConfiguration?: { properties?: Record<string, unknown> } };
+      paths?: Record<string, Record<string, unknown>>;
+      components?: { schemas?: { SPLMeterConfiguration?: { properties?: Record<string, unknown> } } };
+    };
+    const available = docResponse.status === 200 && (typeof doc?.openapi === 'string' || doc?.swagger === '2.0');
+    this.paths = available && doc.paths && typeof doc.paths === 'object' && Object.keys(doc.paths).length
+      ? doc.paths : undefined;
+    const props = available && (doc.components?.schemas ?? doc.definitions)?.SPLMeterConfiguration?.properties;
+    this.legacyMeter = props && 'splWeighting' in props ? false : props && 'weighting' in props ? true : undefined;
     return {
       server_responding: true,
-      openapi_available: docResponse.status === 200,
+      openapi_available: available,
       api_version: versionInfo.api_version,
       rew_version: versionInfo.rew_version
     };
@@ -537,11 +573,8 @@ export class REWApiClient {
     const response = await this.request('GET', '/measurements');
 
     if (response.status !== 200 || response.data === null || typeof response.data !== 'object') {
-      if (options?.requireVerifiedIds) {
-        if (response.status !== 200) this.handleResponseError(response, 'Measurement list');
-        throw new REWApiError('Measurement list response is not a list or index map', 'INVALID_RESPONSE', 200);
-      }
-      return [];
+      if (response.status !== 200) this.handleResponseError(response, 'Measurement list');
+      throw new REWApiError('Measurement list response is not a list or index map', 'INVALID_RESPONSE', 200);
     }
 
     // Current REW returns measurements as an object keyed by a 1-based index
@@ -558,15 +591,13 @@ export class REWApiClient {
       const data: Record<string, unknown> = parsed.success ? parsed.data : rec;
       const id = data.uuid ?? data.id;
       const name = data.name ?? data.title;
-      if (options?.requireVerifiedIds) {
-        if (typeof id !== 'string' || !id.trim() || seen.has(id)) {
-          throw new REWApiError('Measurement list contains missing or duplicate IDs', 'INVALID_RESPONSE', 200);
-        }
-        seen.add(id);
+      if (typeof id !== 'string' || !id.trim() || (options?.requireVerifiedIds !== false && seen.has(id))) {
+        throw new REWApiError('Measurement list contains missing or duplicate IDs', 'INVALID_RESPONSE', 200);
       }
+      seen.add(id);
       const keyIndex = Number.parseInt(key, 10);
       return {
-        uuid: typeof id === 'string' ? id : `measurement_${key}`,
+        uuid: id,
         // REW uses `title`; assumed/legacy shapes use `name`.
         name: typeof name === 'string' ? name : `Measurement ${key}`,
         index: typeof data.index === 'number' ? data.index : (Number.isNaN(keyIndex) ? 0 : keyIndex),
@@ -589,8 +620,11 @@ export class REWApiClient {
 
     const data = response.data as Record<string, unknown>;
 
+    if (!uuid || data?.uuid !== uuid) {
+      throw new REWApiError('REW returned a missing or mismatched measurement UUID', 'INVALID_RESPONSE', 200);
+    }
     return {
-      uuid: (data.uuid as string) || uuid,
+      uuid,
       // REW labels measurements with `title`; `name` is the assumed/legacy key.
       name: (data.name as string) || (data.title as string) || 'Unknown',
       metadata: {
@@ -935,7 +969,17 @@ export class REWApiClient {
    */
   async getBlockingMode(): Promise<boolean> {
     const response = await this.request('GET', '/application/blocking');
-    return response.status === 200 && response.data === true;
+    if (response.status !== 200) this.handleResponseError(response, 'Blocking mode');
+    if (typeof response.data !== 'boolean') {
+      throw new REWApiError('Expected a boolean blocking mode', 'INVALID_RESPONSE', 200);
+    }
+    return response.data;
+  }
+
+  private async restoreBlockingMode(): Promise<void> {
+    if (!await this.setBlockingMode(false) || await this.getBlockingMode()) {
+      throw new REWApiError('Could not restore REW blocking mode. Check REW before retrying.', 'INVALID_RESPONSE', 200);
+    }
   }
 
   /**
@@ -945,16 +989,18 @@ export class REWApiClient {
    * outcome (a ProcessResult, or the UUID of an imported measurement) is in the
    * response itself rather than in a result that has to be polled for.
    */
-  private async withBlockingMode<T>(action: () => Promise<T>): Promise<T> {
+  async withBlockingMode<T>(action: () => Promise<T>): Promise<T> {
     const wasBlocking = await this.getBlockingMode();
     try {
       if (!wasBlocking) {
-        await this.setBlockingMode(true);
+        if (!await this.setBlockingMode(true) || !await this.getBlockingMode()) {
+          throw new REWApiError('REW did not enable blocking mode', 'INVALID_RESPONSE', 200);
+        }
       }
       return await action();
     } finally {
       if (!wasBlocking) {
-        await this.setBlockingMode(false);
+        await this.restoreBlockingMode();
       }
     }
   }
@@ -986,6 +1032,9 @@ export class REWApiClient {
       parameters: parameters || []
     };
 
+    if (command !== 'Cancel' && this.supportsPath('/measure/command', 'post') === false) {
+      throw new REWApiError('This REW build does not advertise measurement commands', 'NOT_FOUND', 404);
+    }
     const response = await this.request('POST', '/measure/command', body);
 
     // Without a Pro licence REW rejects API-triggered measurements with HTTP 401
@@ -1016,7 +1065,7 @@ export class REWApiClient {
     if (response.status !== 200) {
       this.handleResponseError(response, 'Measurement level');
     }
-    return response.data as MeasureValue;
+    return this.parseLevel(response.data);
   }
 
   /**
@@ -1280,29 +1329,31 @@ export class REWApiClient {
   // SIGNAL GENERATOR METHODS
   // ============================================================
 
-  /**
-   * Get generator status — composed from individual endpoints.
-   * The REW API does not have a single /generator/status endpoint.
-   */
   async getGeneratorStatus(): Promise<{
     signal: string;
     level: number;
     level_unit: string;
+    enabled?: boolean;
+    playing?: boolean;
     available_commands: string[];
   }> {
-    const [signalResp, levelResp, commandsResp] = await Promise.all([
-      this.request('GET', '/generator/signal'),
-      this.request('GET', '/generator/level'),
-      this.request('GET', '/generator/commands'),
+    const [signal, level, available_commands] = await Promise.all([
+      this.getGeneratorSignal(), this.getGeneratorLevel(), this.getGeneratorCommands()
     ]);
-    const levelData = levelResp.status === 200 ? levelResp.data as Value : {};
-    const signalData = signalResp.status === 200 ? signalResp.data as Signal : {};
-    return {
-      signal: signalData.signal ?? 'unknown',
-      level: levelData.value ?? 0,
-      level_unit: levelData.unit ?? 'dBFS',
-      available_commands: commandsResp.status === 200 && Array.isArray(commandsResp.data) ? commandsResp.data : [],
-    };
+    let status: { enabled?: boolean; playing?: boolean } = {};
+    if (this.supportsPath('/generator/status')) {
+      const response = await this.request('GET', '/generator/status');
+      if (response.status !== 200) this.handleResponseError(response, 'Generator status');
+      const data = response.data as { enabled?: boolean; playing?: boolean };
+      status = {
+        enabled: typeof data?.enabled === 'boolean' ? data.enabled : undefined,
+        playing: typeof data?.playing === 'boolean' ? data.playing : undefined
+      };
+    }
+    if (!signal || level.value === undefined || !level.unit) {
+      throw new REWApiError('Incomplete generator status', 'INVALID_RESPONSE', 200);
+    }
+    return { signal, level: level.value, level_unit: level.unit, available_commands, ...status };
   }
 
   /**
@@ -1330,12 +1381,14 @@ export class REWApiClient {
 
   /**
    * Set generator signal.
-   * Uses POST (there is no PUT) with a Signal body { signal: "<name>" }.
+   * Uses the signal setter advertised by REW with a Signal body.
    * Valid names come from GET /generator/signals (e.g. "pinknoise",
    * "logsweep"), not display strings like "Pink noise".
    */
   async setGeneratorSignal(signal: string): Promise<boolean> {
-    const response = await this.request('POST', '/generator/signal', { signal });
+    const method = this.supportsPath('/generator/signal', 'post') === false &&
+      this.supportsPath('/generator/signal', 'put') ? 'PUT' : 'POST';
+    const response = await this.request(method, '/generator/signal', { signal });
     return response.status === 200;
   }
 
@@ -1347,7 +1400,17 @@ export class REWApiClient {
     if (response.status !== 200) {
       this.handleResponseError(response, 'Generator level');
     }
-    return response.data as Value;
+    return this.parseLevel(response.data);
+  }
+
+  private parseLevel(raw: unknown): MeasureValue {
+    const data = raw as { level?: number; value?: number; unit?: string };
+    const value = data?.value ?? data?.level;
+    if (typeof value !== 'number' || !Number.isFinite(value) || typeof data.unit !== 'string' ||
+        (data.level !== undefined && data.level !== value)) {
+      throw new REWApiError('Invalid output level or unit', 'INVALID_RESPONSE', 200);
+    }
+    return { ...data, value };
   }
 
   /**
@@ -1400,8 +1463,16 @@ export class REWApiClient {
    * Returns 202 for async commands
    */
   async executeGeneratorCommand(command: string): Promise<boolean> {
-    const response = await this.request('POST', '/generator/command', { command, parameters: [] });
-    return response.status === 200 || response.status === 202;
+    const path = this.supportsPath('/generator/command', 'post') === false &&
+      this.supportsPath('/generator/commands', 'post') ? '/generator/commands' : '/generator/command';
+    if (command !== 'Stop' && this.supportsPath(path, 'post') === false) return false;
+    const response = await this.request('POST', path, { command, parameters: [] });
+    if (response.status !== 200 && response.status !== 202) return false;
+    if (this.supportsPath('/generator/status') && ['Play', 'Stop'].includes(command)) {
+      const status = await this.request('GET', '/generator/status');
+      return status.status === 200 && (status.data as { playing?: boolean })?.playing === (command === 'Play');
+    }
+    return response.status === 200;
   }
 
   // ============================================================
@@ -1426,7 +1497,7 @@ export class REWApiClient {
    */
   async executeSPLMeterCommand(meterId: number, command: string): Promise<boolean> {
     const response = await this.request('POST', `/spl-meter/${meterId}/command`, { command, parameters: [] });
-    return response.status === 200 || response.status === 202;
+    return response.status === 200;
   }
 
   /**
@@ -1441,7 +1512,11 @@ export class REWApiClient {
     if (response.status !== 200) {
       this.handleResponseError(response, `SPL meter ${meterId} levels`);
     }
-    return response.data as SPLValues;
+    const levels = response.data as SPLValues & { weighting?: string };
+    if (!levels || typeof levels !== 'object') {
+      throw new REWApiError('Invalid SPL meter readings', 'INVALID_RESPONSE', 200);
+    }
+    return levels.weighting ? { ...levels, splWeighting: levels.splWeighting ?? levels.weighting } : levels;
   }
 
   /**
@@ -1465,7 +1540,7 @@ export class REWApiClient {
    *  - `mode` ('SPL'|'Leq'|'SEL') → showSPL/showLeq/showSEL
    */
   async setSPLMeterConfig(meterId: number, config: SPLMeterConfigInput): Promise<boolean> {
-    const body: SPLMeterConfiguration = {};
+    const body: SPLMeterConfigInput = {};
     const rawKeys: (keyof SPLMeterConfiguration)[] = [
       'showSPL', 'showLeq', 'showSEL', 'splWeighting', 'leqWeighting', 'selWeighting',
       'filter', 'highPassActive', 'rollingLeqActive', 'rollingLeqMinutes'
@@ -1475,18 +1550,32 @@ export class REWApiClient {
         (body[key] as unknown) = config[key];
       }
     }
-    if (config.weighting !== undefined) {
+    if (this.legacyMeter === undefined) {
+      const current = await this.getSPLMeterConfig(meterId);
+      if (!current || typeof current !== 'object') return false;
+      this.legacyMeter = 'weighting' in current || 'mode' in current;
+    }
+    if (this.legacyMeter) {
+      if (config.splWeighting || config.leqWeighting || config.selWeighting ||
+          config.showSPL !== undefined || config.showLeq !== undefined || config.showSEL !== undefined) {
+        throw new REWApiError('This REW build only supports a shared meter weighting and display mode', 'INVALID_RESPONSE', 200);
+      }
+      if (config.weighting) body.weighting = config.weighting;
+      if (config.mode) body.mode = config.mode;
+    } else if (config.weighting !== undefined) {
       body.splWeighting = config.weighting;
       body.leqWeighting = config.weighting;
       body.selWeighting = config.weighting;
     }
-    if (config.mode !== undefined) {
+    if (!this.legacyMeter && config.mode !== undefined) {
       body.showSPL = config.mode === 'SPL';
       body.showLeq = config.mode === 'Leq';
       body.showSEL = config.mode === 'SEL';
     }
     const response = await this.request('POST', `/spl-meter/${meterId}/configuration`, body);
-    return response.status === 200;
+    if (response.status !== 200) return false;
+    const actual = await this.getSPLMeterConfig(meterId) as Record<string, unknown>;
+    return !!actual && Object.entries(body).every(([key, value]) => actual[key] === value);
   }
 
   // ============================================================
@@ -1520,7 +1609,7 @@ export class REWApiClient {
    */
   async stopInputLevelMonitoring(): Promise<boolean> {
     const response = await this.request('POST', '/input-levels/command', { command: 'Stop', parameters: [] });
-    return response.status === 200 || response.status === 202;
+    return response.status === 200;
   }
 
   /**
@@ -1574,16 +1663,34 @@ export class REWApiClient {
    */
   async getGroupDelay(uuid: string, options?: { ppo?: number }): Promise<GroupDelayData> {
     let path = `/measurements/${uuid}/group-delay`;
+    if (this.supportsPath(path) === false) {
+      throw new REWApiError('This REW build does not support group delay', 'NOT_FOUND', 404);
+    }
     if (options?.ppo) {
       path += `?ppo=${options.ppo}`;
     }
     const response = await this.request('GET', path);
-    if (response.status !== 200 || !response.data) {
+    if (response.status !== 200) {
       this.handleResponseError(response, `Group delay for ${uuid}`);
     }
-    // Response is a FrequencyResponse whose base64 `magnitude` carries the
-    // group-delay values in seconds (unit "s"); convert to milliseconds.
-    const decoded = this.decodeFrequencyResponse(response.data as FrequencyResponse);
+    const data = response.data as FrequencyResponse | null;
+    if (typeof data?.magnitude !== 'string' || !data.magnitude || !isValidREWBase64(data.magnitude)) {
+      throw new REWApiError('Missing or invalid group delay float data', 'INVALID_RESPONSE', 200);
+    }
+    if (data.unit !== undefined && data.unit !== 's' && data.unit !== 'seconds') {
+      throw new REWApiError('Expected group delay in seconds', 'INVALID_RESPONSE', 200);
+    }
+    const { startFreq, ppo, freqStep, magnitude } = data;
+    const validSpacing = ppo === undefined || ppo === 0
+      ? typeof freqStep === 'number' && Number.isFinite(freqStep) && freqStep > 0
+      : Number.isInteger(ppo) && ppo > 0 && startFreq !== 0 && (freqStep === undefined || freqStep === 0);
+    if (!validSpacing || typeof startFreq !== 'number' || !Number.isFinite(startFreq) || startFreq < 0) {
+      throw new REWApiError('Invalid group delay frequency axis', 'INVALID_RESPONSE', 200);
+    }
+    const decoded = this.decodeFrequencyResponse({ startFreq, ppo, freqStep, magnitude });
+    if (!decoded.magnitude.every(Number.isFinite) || !decoded.frequencies_hz.every(Number.isFinite)) {
+      throw new REWApiError('Non-finite group delay data', 'INVALID_RESPONSE', 200);
+    }
     const result: GroupDelayData = {
       frequencies_hz: decoded.frequencies_hz,
       group_delay_ms: decoded.magnitude.map((s) => s * 1000),
@@ -1659,10 +1766,11 @@ export class REWApiClient {
    */
   async getMeasurementCommands(uuid: string): Promise<string[]> {
     const response = await this.request('GET', `/measurements/${uuid}/commands`);
-    if (response.status !== 200) {
-      return [];
+    if (response.status !== 200) this.handleResponseError(response, 'Measurement commands');
+    if (!Array.isArray(response.data) || !response.data.every(item => typeof item === 'string')) {
+      throw new REWApiError('Invalid list of measurement commands', 'INVALID_RESPONSE', 200);
     }
-    return Array.isArray(response.data) ? response.data : [];
+    return response.data;
   }
 
   /**
@@ -1671,11 +1779,10 @@ export class REWApiClient {
    * "Generate minimum phase", "Smooth", "Normalise", "Invert", "Offset",
    * "Trim IR", "Window", "Time align", "Delete", etc.
    */
-  async executeMeasurementCommand(uuid: string, command: string, parameters?: string[]): Promise<CommandExecutionResult> {
-    const response = await this.request('POST', `/measurements/${uuid}/command`, {
-      command,
-      parameters: parameters || [],
-    });
+  async executeMeasurementCommand(uuid: string, command: string, parameters: Record<string, string> = {}): Promise<CommandExecutionResult> {
+    const path = `/measurements/${uuid}/command`;
+    if (this.supportsPath(path, 'post') === false) throw new REWApiError('Measurement commands are unavailable', 'NOT_FOUND', 404);
+    const response = await this.request('POST', path, { command, parameters });
     return {
       success: response.status === 200 || response.status === 202,
       status: response.status,
@@ -2021,6 +2128,30 @@ export class REWApiClient {
     return (response.data as InputChannel).channel ?? 0;
   }
 
+  async getJavaOutputChannels(): Promise<string[]> {
+    const result = await this.request('GET', '/audio/java/output-channels');
+    if (result.status !== 200) this.handleResponseError(result, 'Java output channels');
+    if (!Array.isArray(result.data) || !result.data.every(name => typeof name === 'string' && name.trim())) {
+      throw new REWApiError('Invalid Java output channels', 'INVALID_RESPONSE', 200);
+    }
+    return result.data;
+  }
+
+  async getJavaOutputChannel(): Promise<string> {
+    const result = await this.request('GET', '/audio/java/output-channel');
+    if (result.status !== 200) this.handleResponseError(result, 'Java output channel');
+    const channel = (result.data as { channel?: string })?.channel;
+    if (typeof channel !== 'string' || !channel.trim()) {
+      throw new REWApiError('Unknown Java output channel', 'INVALID_RESPONSE', 200);
+    }
+    return channel;
+  }
+
+  async setJavaOutputChannel(channel: string): Promise<boolean> {
+    if (!channel.trim() || this.supportsPath('/audio/java/output-channel', 'post') === false) return false;
+    return (await this.request('POST', '/audio/java/output-channel', { channel })).status === 200;
+  }
+
   /**
    * Get output channel mapping
    */
@@ -2258,16 +2389,17 @@ export class REWApiClient {
     return new Set(measurements.map((m) => m.uuid));
   }
 
-  /**
-   * Measurements that have appeared since `before` was taken. By the time this
-   * is called the import has already been accepted, so a failed list read
-   * yields no UUIDs rather than turning the import into an error.
-   */
   private async measurementsCreatedSince(before: Set<string>): Promise<string[]> {
-    try {
-      return [...await this.measurementUuids()].filter((uuid) => !before.has(uuid));
-    } catch {
-      return [];
+    const after = await this.measurementUuids();
+    if ([...before].some(uuid => !after.has(uuid))) {
+      throw new REWApiError('Measurements were removed during import. Check the list before retrying.', 'INVALID_RESPONSE', 200);
+    }
+    return [...after].filter(uuid => !before.has(uuid));
+  }
+
+  private requireImportPath(path: string): void {
+    if (this.supportsPath(path, 'post') === false) {
+      throw new REWApiError(`This REW build does not support POST ${path}`, 'NOT_FOUND', 404);
     }
   }
 
@@ -2297,7 +2429,8 @@ export class REWApiClient {
    * the first measurement of a multi-channel file, so the measurement list is
    * compared before and after to find them all.
    */
-  private async runImport(path: string, body: unknown): Promise<ImportResult> {
+  private async runImport(path: string, body: unknown, expected: number | null = 1): Promise<ImportResult> {
+    this.requireImportPath(path);
     const before = await this.measurementUuids();
     const response = await this.withBlockingMode(() => this.request('POST', path, body));
     const rejected = this.importRejection(response, path);
@@ -2306,10 +2439,27 @@ export class REWApiClient {
     }
 
     const message = responseMessage(response);
-    const named = /measurement UUID ([0-9a-f-]{36})/i.exec(message ?? '')?.[1];
+    if (response.status === 202) {
+      return { success: true, uuid: undefined, uuids: [], message };
+    }
+    const completion = /(?:^|\bID \d+ )completed(?:, measurement UUID ([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}))?\.?$/i.exec(message?.trim() ?? '');
+    if (!completion) {
+      return { success: false, message: message || 'REW did not confirm the import. Check the measurement list before retrying.' };
+    }
+    const named = completion[1];
+    if (named && before.has(named)) {
+      return { success: false, message: 'REW reported a UUID already in use. Check the measurement list before retrying.' };
+    }
+    if (named && expected === 1) {
+      return { success: true, uuid: named, uuids: [named], message };
+    }
     const created = await this.measurementsCreatedSince(before);
-    const uuids = named !== undefined && !created.includes(named) ? [named, ...created] : created;
-    return { success: true, uuid: named ?? uuids[0], uuids, message };
+    if (!created.length || (named && !created.includes(named)) || (expected !== null && created.length !== expected)) {
+      const count = expected === null ? 'at least one result' : `${expected} result${expected === 1 ? '' : 's'}`;
+      return { success: false, message: `Could not verify the import. Expected ${count} and found ${created.length} new entries. Check the list before retrying.` };
+    }
+    const uuids = named ? [named, ...created.filter(uuid => uuid !== named)] : created;
+    return { success: true, uuid: uuids[0], uuids, message };
   }
 
   /**
@@ -2349,6 +2499,20 @@ export class REWApiClient {
     });
   }
 
+  private importChannelCount(channels?: string): number | null {
+    if (channels === undefined || channels.trim().toLowerCase() === 'all') return null;
+    let count = 0;
+    for (const range of channels.split(',')) {
+      const match = /^(\d+)(?:\s*-\s*(\d+))?$/.exec(range.trim());
+      if (!match) return 0;
+      const start = Number(match[1]);
+      const end = Number(match[2] ?? match[1]);
+      if (!Number.isSafeInteger(end) || start < 1 || end < start) return 0;
+      count += end - start + 1;
+    }
+    return count;
+  }
+
   /**
    * Import an impulse response file (WAV and similar).
    * POST /import/impulse-response with a FilePath body. `channels` picks
@@ -2356,9 +2520,12 @@ export class REWApiClient {
    * when it is omitted, each as its own measurement.
    */
   async importImpulseResponseFile(filePath: string, channels?: string): Promise<ImportResult> {
+    const expected = this.importChannelCount(channels);
+    if (expected === 0) return { success: false, message: 'Invalid channel selection. Use 1-based channels or ranges.' };
     return this.runImport(
       '/import/impulse-response',
-      channels ? { path: filePath, channels } : { path: filePath }
+      channels ? { path: filePath, channels } : { path: filePath },
+      expected
     );
   }
 
@@ -2402,6 +2569,7 @@ export class REWApiClient {
     options?: { channel?: number; saveOption?: 'Current' | 'Peak' | 'Both' }
   ): Promise<ImportResult> {
     const path = '/import/rta-file';
+    this.requireImportPath(path);
     const saveOption = options?.saveOption ?? 'Current';
     const before = await this.measurementUuids();
     const response = await this.request('POST', path, {
@@ -2418,19 +2586,23 @@ export class REWApiClient {
     const deadline = Date.now() + this.config.timeout;
     let uuids: string[] = [];
     while (uuids.length < expected && Date.now() < deadline) {
-      await new Promise((resolve) => setTimeout(resolve, 250));
+      await new Promise((resolve) => setTimeout(resolve, Math.min(250, deadline - Date.now())));
       uuids = await this.measurementsCreatedSince(before);
     }
-    if (uuids.length > 0) {
+    if (uuids.length === expected) {
       return { success: true, uuid: uuids[0], uuids, message: responseMessage(response) };
+    }
+    if (uuids.length > expected) {
+      return { success: false, message: `Expected ${expected} RTA measurements but found ${uuids.length} new entries. Check the measurement list before retrying.` };
     }
 
     const progress = await this.request('GET', `${path}/progress`);
     const percent = typeof progress.data === 'number' ? ` (import progress ${progress.data}%)` : '';
+    const count = uuids.length ? `only ${uuids.length} of ${expected} measurements` : 'no measurement';
     return {
       success: false,
-      message: `REW accepted the file but no measurement appeared within ${this.config.timeout / 1000} s${percent}. ` +
-        'Check that the channel exists in the file; a long file may still be processing.'
+      message: `REW accepted the file but ${count} appeared within ${this.config.timeout / 1000} s${percent}. ` +
+        'Check the channel and the measurement list before retrying. REW may still be processing the file.'
     };
   }
 
@@ -2447,6 +2619,10 @@ export class REWApiClient {
     channels?: string
   ): Promise<ImportResult> {
     const stimulusEndpoint = '/import/sweep-recordings/stimulus';
+    const expected = this.importChannelCount(channels);
+    if (expected === 0) return { success: false, message: 'Invalid channel selection. Use 1-based channels or ranges.' };
+    this.requireImportPath(stimulusEndpoint);
+    this.requireImportPath('/import/sweep-recordings/response');
     const stimulus = await this.request('POST', stimulusEndpoint, stimulusPath);
     // REW remembers the stimulus path even when it rejects the file, and a
     // response imported against a rejected stimulus fails inside REW, so stop here.
@@ -2454,9 +2630,13 @@ export class REWApiClient {
     if (rejected) {
       return rejected;
     }
+    if (stimulus.status === 202) {
+      return { success: false, message: 'REW has not finished loading the sweep stimulus. The response was not submitted.' };
+    }
     return this.runImport(
       '/import/sweep-recordings/response',
-      channels ? { path: responsePath, channels } : { path: responsePath }
+      channels ? { path: responsePath, channels } : { path: responsePath },
+      expected
     );
   }
 

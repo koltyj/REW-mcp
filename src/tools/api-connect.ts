@@ -5,6 +5,7 @@
  * REW must be launched with -api flag or have API enabled in preferences.
  */
 
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { z } from 'zod';
 import { createREWApiClient, REWApiClient } from '../api/rew-client.js';
 import type { ToolResponse } from '../types/index.js';
@@ -16,7 +17,7 @@ export const ApiConnectInputSchema = z.object({
     .describe('REW API port (default 4735)'),
   timeout_ms: z.number().int().min(1000).max(60000).default(10000)
     .describe('Connection timeout in milliseconds'),
-  host: z.string().default('127.0.0.1')
+  host: z.string().regex(/^(?:[a-z0-9][a-z0-9.-]*|\[[0-9a-f:]+\])$/i, 'Use a hostname or IP address').default('127.0.0.1')
     .describe('Host address (default localhost)')
 });
 
@@ -32,6 +33,7 @@ export interface ApiConnectResult {
   api_capabilities: {
     pro_features: boolean;
     blocking_mode: boolean;
+    blocking_enabled?: boolean;
   };
   error_message?: string;
   diagnostics?: {
@@ -44,12 +46,31 @@ export interface ApiConnectResult {
 
 // Store active client connection
 let activeClient: REWApiClient | null = null;
+const scopedClient = new AsyncLocalStorage<REWApiClient>();
+
+export async function withApiConnection<T>(input: unknown, run: () => Promise<T>, bound?: REWApiClient): Promise<T> {
+  if (input === undefined) return bound ? scopedClient.run(bound, run) : run();
+  const { host, port, timeout_ms } = ApiConnectInputSchema.strict().parse(input);
+  const client = createREWApiClient({ host, port, timeout: timeout_ms });
+  if (bound) {
+    if (client.endpoint !== bound.endpoint) throw new Error('Use the original REW endpoint to stop or check playback.');
+    return scopedClient.run(bound, run);
+  }
+  try {
+    await client.healthCheck();
+    const status = await client.connect();
+    if (!status.connected) throw new Error(status.error_message ?? 'Cannot connect to REW');
+    return await scopedClient.run(client, run);
+  } finally {
+    client.disconnect();
+  }
+}
 
 /**
  * Get the active API client (for use by other tools)
  */
 export function getActiveApiClient(): REWApiClient | null {
-  return activeClient;
+  return scopedClient.getStore() ?? activeClient;
 }
 
 /**
@@ -60,13 +81,7 @@ export async function executeApiConnect(input: ApiConnectInput): Promise<ToolRes
     // Validate input
     const validated = ApiConnectInputSchema.parse(input);
 
-    // Disconnect existing client if any
-    if (activeClient) {
-      activeClient.disconnect();
-    }
-
-    // Create new client
-    activeClient = createREWApiClient({
+    const candidate = createREWApiClient({
       host: validated.host,
       port: validated.port,
       timeout: validated.timeout_ms
@@ -75,16 +90,18 @@ export async function executeApiConnect(input: ApiConnectInput): Promise<ToolRes
     const testedUrl = `http://${validated.host}:${validated.port}`;
 
     // First run a health check to get diagnostics
-    const healthCheck = await activeClient.healthCheck();
+    const healthCheck = await candidate.healthCheck();
 
     // Attempt full connection
-    const connectionStatus = await activeClient.connect();
+    const connectionStatus = await candidate.connect();
 
     if (!connectionStatus.connected) {
+      activeClient?.disconnect();
       activeClient = null;
-      
       return {
-        status: 'success',
+        status: 'error',
+        error_type: 'connection_error',
+        message: connectionStatus.error_message ?? 'Could not connect to REW',
         data: {
           status: 'error',
           api_version: connectionStatus.api_version,
@@ -106,6 +123,8 @@ export async function executeApiConnect(input: ApiConnectInput): Promise<ToolRes
       };
     }
 
+    activeClient?.disconnect();
+    activeClient = candidate;
     const connectResult = {
       status: 'success' as const,
       data: {

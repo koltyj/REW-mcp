@@ -4,7 +4,7 @@ Connect to a running REW instance's REST API.
 
 ## Description
 
-Establishes connection to REW's REST API for live measurement access.
+Sets the default REW endpoint for the current stdio process. For a single independent request, use `rew_api_list_measurements({ connection: {} })` or pass a `connection` object with the fields below to any other API tool. The default endpoint stays unchanged. Each connection reads the advertised Swagger 2 or OpenAPI document when available.
 REW must be launched with `-api` flag or have API enabled in preferences.
 
 **Important**: The REW REST API requires **version 5.30 or later**.
@@ -14,7 +14,7 @@ REW must be launched with `-api` flag or have API enabled in preferences.
 - REW version 5.30+ running
 - API enabled and started in Preferences → API
 - Default port: 4735
-- Access restricted to localhost (127.0.0.1)
+- The default address is 127.0.0.1. Use a trusted host for remote access.
 
 ## Enabling the REW API
 
@@ -59,14 +59,14 @@ Alternatively, launch REW from terminal with the `-api` flag:
 
 ## Output
 
-Returns connection status:
+The response reports connection status. Failures set MCP `isError` and include connection diagnostics under `data` when available.
 - `status` - "connected" or "error"
 - `rew_version` - REW application version (e.g. "5.40 Beta 130"), parsed from the `/version` endpoint
 - `api_version` - REW REST API version (e.g. "0.9.5"), parsed from the `/version` endpoint
 - `api_version_supported` - `true` when the reported API version matches the version this client was verified against (major.minor of `0.9.5`)
 - `compatibility_warning` - Present when the API version differs from the verified one; explains that endpoints may have changed and results may be unreliable
 - `measurements_available` - Number of measurements in REW
-- `api_capabilities` - Blocking mode availability (`blocking_mode`, derived from `GET /application/blocking`) and `pro_features`. **Note:** REW API 0.9.5 exposes no endpoint to query the Pro licence, so `pro_features` is always reported as `false`; a Pro-gated operation (e.g. a sweep measurement) fails at call time if the licence is missing.
+- `api_capabilities.blocking_mode` reports endpoint availability. `blocking_enabled` reports the current boolean setting when known. API 0.9.5 cannot verify a Pro licence. The legacy `pro_features` field stays false even on licensed installations.
 - `diagnostics` - Connection diagnostics (see below)
 
 ### Diagnostics Object

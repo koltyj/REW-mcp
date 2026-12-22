@@ -3,7 +3,7 @@
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "mcp__rew-mcp__rew\\.(analyze_room|optimize_room|api_measurement_session|api_calibrate_spl|interpret_with_glm_context|api_check_levels|api_measure|api_measure_workflow)",
+        "matcher": "^mcp__rew-mcp__rew_(analyze_room|optimize_room|api_measurement_session|api_calibrate_spl|interpret_with_glm_context|api_check_levels|api_measure|api_measure_workflow)$",
         "hooks": [
           {
             "type": "prompt",

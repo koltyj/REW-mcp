@@ -6,6 +6,7 @@
  */
 
 import { z } from 'zod';
+import { startPlayback, stopPlayback, unconfirmedStop } from './playback.js';
 import { getActiveApiClient } from './api-connect.js';
 import { REWApiError } from '../api/rew-api-error.js';
 import type { ToolResponse } from '../types/index.js';
@@ -32,8 +33,8 @@ export interface ApiGeneratorResult {
   success: boolean;
   message: string;
   generator_status?: {
-    enabled: boolean;
-    playing: boolean;
+    enabled?: boolean;
+    playing?: boolean;
     signal?: string;
     level_db?: number;
     frequency_hz?: number;
@@ -45,7 +46,7 @@ export interface ApiGeneratorResult {
 /**
  * Execute API generator tool
  */
-export async function executeApiGenerator(input: ApiGeneratorInput): Promise<ToolResponse<ApiGeneratorResult>> {
+export async function executeApiGenerator(input: ApiGeneratorInput, signal?: AbortSignal): Promise<ToolResponse<ApiGeneratorResult>> {
   try {
     const validated = ApiGeneratorInputSchema.parse(input);
     const client = getActiveApiClient();
@@ -73,8 +74,8 @@ export async function executeApiGenerator(input: ApiGeneratorInput): Promise<Too
             success: true,
             message: `Generator signal: ${composedStatus.signal}`,
             generator_status: {
-              enabled: true,
-              playing: composedStatus.available_commands?.includes('Stop') ?? false,
+              enabled: composedStatus.enabled,
+              playing: composedStatus.playing,
               signal: composedStatus.signal,
               level_db: composedStatus.level,
               frequency_hz: frequency ?? undefined
@@ -100,28 +101,28 @@ export async function executeApiGenerator(input: ApiGeneratorInput): Promise<Too
 
       case 'start': {
         // REW API uses "Play" command for generator
-        const success = await client.executeGeneratorCommand('Play');
+        const success = await startPlayback(client, signal);
 
         return {
           status: 'success',
           data: {
             action: 'start',
             success,
-            message: success ? 'Generator started' : 'Failed to start generator'
+            message: success ? 'Generator started. Automatic stop after 60 seconds.' : 'Failed to start generator'
           }
         };
       }
 
       case 'stop': {
         // REW API uses "Stop" command for generator
-        const success = await client.executeGeneratorCommand('Stop');
+        const success = await stopPlayback(client);
 
         return {
           status: 'success',
           data: {
             action: 'stop',
             success,
-            message: success ? 'Generator stopped' : 'Failed to stop generator'
+            message: success ? 'Generator stopped' : unconfirmedStop
           }
         };
       }

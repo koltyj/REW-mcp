@@ -1,6 +1,6 @@
 # rew_api_generator
 
-Control REW's signal generator via API.
+The server requests Stop after 60 seconds of manual generator playback or semi-automated SPL calibration. A clean disconnect also requests Stop. A crash or an unreachable REW instance can prevent that request. Keep local control of monitor gain and stop playback in REW if the server cannot confirm it.
 
 ## Description
 
@@ -47,7 +47,7 @@ Generate test signals including sine tones, pink noise, white noise, sweeps, and
 ## Actions
 
 ### status
-Get current generator status including signal type, level, and playing state.
+Get the selected signal and level. Playing state is available when REW advertises a status endpoint.
 
 ### list_signals
 List all available signal types.
@@ -59,7 +59,7 @@ Start the signal generator.
 Stop the signal generator.
 
 ### set_signal
-Change the signal type (e.g., "Pink noise", "Sine", "White noise").
+Change the signal type (e.g., "pinknoise", "sine", "whitenoise").
 
 ### set_level
 Set the output level in dBFS.
@@ -70,10 +70,10 @@ Set the frequency for tone signals.
 ## Common Signals
 
 - `sine` - Pure sine wave tone
-- `Pink noise` - Pink noise (equal energy per octave)
-- `White noise` - White noise (equal energy per Hz)
+- `pinknoise` - Pink noise (equal energy per octave)
+- `whitenoise` - White noise (equal energy per Hz)
 - `square` - Square wave
-- `sweep` - Log sweep
+- `logsweep` - Log sweep
 
 ## Examples
 
@@ -88,7 +88,7 @@ Set the frequency for tone signals.
 ```json
 {
   "action": "set_signal",
-  "signal": "Pink noise"
+  "signal": "pinknoise"
 }
 ```
 ```json

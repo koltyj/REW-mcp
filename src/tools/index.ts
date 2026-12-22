@@ -5,7 +5,8 @@
  */
 
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
-import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
+import type { ToolResponse } from '../types/index.js';
+import { CallToolRequestSchema, ListToolsRequestSchema, type CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { zodToJsonSchema } from 'zod-to-json-schema';
 
 import { executeIngest, IngestInputSchema } from './ingest.js';
@@ -15,7 +16,9 @@ import { executeDecay, DecayInputSchema } from './decay.js';
 import { executeImpulse, ImpulseInputSchema } from './impulse.js';
 import { executeGLMInterpret, GLMInterpretInputSchema } from './glm-interpret.js';
 import { executeAveraging, AveragingInputSchema } from './averaging.js';
-import { executeApiConnect, ApiConnectInputSchema } from './api-connect.js';
+import { shutdownRun } from './measurement-run.js';
+import { currentPlayback, shutdownPlayback } from './playback.js';
+import { executeApiConnect, ApiConnectInputSchema, withApiConnection } from './api-connect.js';
 import { executeApiListMeasurements, ApiListMeasurementsInputSchema } from './api-list-measurements.js';
 import { executeApiGetMeasurement, ApiGetMeasurementInputSchema } from './api-get-measurement.js';
 import { executeTargetCompare, TargetCompareInputSchema } from './target-compare.js';
@@ -39,7 +42,9 @@ import { executeApiRTA, ApiRTAInputSchema } from './api-rta.js';
 /**
  * Register all tools with the MCP server
  */
-export function registerTools(server: Server): void {
+export function registerTools(server: Server): () => Promise<void> {
+  let operation: { name: string; controller: AbortController; done: Promise<void> } | undefined;
+  let closing = false;
   // List tools handler
   server.setRequestHandler(ListToolsRequestSchema, async () => {
     return {
@@ -101,7 +106,7 @@ export function registerTools(server: Server): void {
         {
           name: 'rew_api_list_measurements',
           title: 'List REW Measurements',
-          description: 'List all measurements available in the connected REW instance. Requires prior connection via rew_api_connect.',
+          description: 'List all measurements available in the connected REW instance. Supply connection or use rew_api_connect first.',
           inputSchema: zodToJsonSchema(ApiListMeasurementsInputSchema)
         },
         {
@@ -132,7 +137,7 @@ export function registerTools(server: Server): void {
         {
           name: 'rew_api_generator',
           title: 'Control REW Signal Generator',
-          description: 'Control REW signal generator via API. Generate test tones, pink noise, sweeps. Actions: status, start, stop, set_signal, set_level, set_frequency, list_signals. set_signal expects a valid REW signal name from list_signals (e.g. "pinknoise", "logsweep", "sine") — not a display string like "Pink noise".',
+          description: 'Control REW signal generator with automatic Stop after 60 seconds. Generate test tones, pink noise, sweeps. Actions: status, start, stop, set_signal, set_level, set_frequency, list_signals. set_signal expects a valid REW signal name from list_signals (e.g. "pinknoise", "logsweep", "sine") — not a display string like "Pink noise".',
           inputSchema: zodToJsonSchema(ApiGeneratorInputSchema)
         },
         {
@@ -144,13 +149,13 @@ export function registerTools(server: Server): void {
         {
           name: 'rew_api_measure_workflow',
           title: 'REW Measurement Workflow',
-          description: 'Complete measurement workflow orchestration. Actions: setup (auto-configure devices), check_levels (verify signal chain), calibrate_level (target SPL, 60-80 dB, with a running calibrated SPL meter), measure (single sweep), measure_sequence (repeated sweeps), read_manual_measurement (identify a sweep the user ran by hand), get_status. Sweeps play through the output currently selected in REW; output_channel does not change routing. Automated sweeps require a REW Pro license: without one, measure returns baseline_measurement_ids, the user runs one sweep in REW, and read_manual_measurement with that baseline returns the new measurement.',
+          description: 'Complete measurement workflow orchestration. Actions: setup (auto-configure devices), check_levels (verify signal chain), calibrate_level (target SPL, 60-80 dB, with a running calibrated SPL meter), measure (single sweep), measure_sequence (repeated sweeps), read_manual_measurement (identify a sweep the user ran by hand), get_status. Verifies Java output selection before playback and restores it afterwards. The default sequence measures left then right. Automated sweeps require a REW Pro license: without one, measure returns baseline_measurement_ids, the user runs one sweep in REW, and read_manual_measurement with that baseline returns the new measurement.',
           inputSchema: zodToJsonSchema(ApiMeasureWorkflowInputSchema)
         },
         {
           name: 'rew_api_calibrate_spl',
           title: 'Calibrate Monitor SPL',
-          description: 'Semi-automated monitor level calibration workflow. Actions: start (play pink noise + start SPL meter), check (read current SPL + get adjustment guidance), stop (end calibration). Guides user to target SPL (default: 85 dB broadcast reference) with configurable tolerance.',
+          description: 'Pink noise has a 60-second limit. Check the monitor volume before starting. Actions: start (play pink noise + start SPL meter), check (read current SPL + get adjustment guidance), stop (end calibration). Guides user to target SPL (default: 85 dB broadcast reference) with configurable tolerance.',
           inputSchema: zodToJsonSchema(ApiCalibrateSPLInputSchema)
         },
         {
@@ -207,141 +212,58 @@ export function registerTools(server: Server): void {
           description: 'Control REW Real-Time Analyzer via API. Actions: start, stop, capture, reset, configure, read_levels, read_captured, read_captured_peak, read_distortion. read_captured/read_captured_peak return decoded arrays { frequencies_hz, magnitude_db, phase_degrees?, unit, smoothing } (base64 float32 decoded); when RTA has no snapshot the response carries a message and empty arrays.',
           inputSchema: zodToJsonSchema(ApiRTAInputSchema)
         }
-      ]
+      ].map(tool => {
+        if (!tool.name.startsWith('rew_api_') || tool.name === 'rew_api_connect') return tool;
+        const inputSchema = tool.inputSchema as { properties?: Record<string, unknown> };
+        return { ...tool, inputSchema: { ...inputSchema, properties: {
+          ...inputSchema.properties,
+          connection: zodToJsonSchema(ApiConnectInputSchema.describe(
+            'Optional connection for this call only. Use {} for localhost:4735 without a previous connect call.'
+          ))
+        } } };
+      })
     };
   });
 
-  // Call tool handler
-  server.setRequestHandler(CallToolRequestSchema, async (request) => {
-    const { name, arguments: args } = request.params;
-    
+  server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
+    const { name, arguments: args = {} } = request.params;
     try {
-      let result;
-      
-      switch (name) {
-        case 'rew_ingest_measurement':
-          result = await executeIngest(args as any);
-          break;
-          
-        case 'rew_compare_measurements':
-          result = await executeCompare(args as any);
-          break;
-          
-        case 'rew_analyze_room_modes':
-          result = await executeRoomModes(args as any);
-          break;
-          
-        case 'rew_analyze_decay':
-          result = await executeDecay(args as any);
-          break;
-          
-        case 'rew_analyze_impulse':
-          result = await executeImpulse(args as any);
-          break;
-          
-        case 'rew_interpret_with_glm_context':
-          result = await executeGLMInterpret(args as any);
-          break;
-          
-        case 'rew_average_measurements':
-          result = await executeAveraging(args as any);
-          break;
-          
-        case 'rew_api_connect':
-          result = await executeApiConnect(args as any);
-          break;
-          
-        case 'rew_api_list_measurements':
-          result = await executeApiListMeasurements(args as any);
-          break;
-          
-        case 'rew_api_get_measurement':
-          result = await executeApiGetMeasurement(args as any);
-          break;
-          
-        case 'rew_compare_to_target':
-          result = await executeTargetCompare(args as any);
-          break;
-          
-        case 'rew_api_measure':
-          result = await executeApiMeasure(args as any);
-          break;
-          
-        case 'rew_api_audio':
-          result = await executeApiAudio(args as any);
-          break;
-          
-        case 'rew_api_generator':
-          result = await executeApiGenerator(args as any);
-          break;
-          
-        case 'rew_api_spl_meter':
-          result = await executeApiSPLMeter(args as any);
-          break;
-          
-        case 'rew_api_measure_workflow':
-          result = await executeApiMeasureWorkflow(args as any);
-          break;
-
-        case 'rew_api_calibrate_spl':
-          result = await executeApiCalibrateSPL(args as any);
-          break;
-
-        case 'rew_api_check_levels':
-          result = await executeApiCheckLevels(args as any);
-          break;
-
-        case 'rew_api_measurement_session':
-          result = await executeApiMeasurementSession(args as any);
-          break;
-
-        case 'rew_analyze_room':
-          result = await executeAnalyzeRoom(args as any);
-          break;
-
-        case 'rew_optimize_room':
-          result = await executeOptimizeRoom(args as any);
-          break;
-
-        case 'rew_api_measurement_commands':
-          result = await executeApiMeasurementCommands(args as any);
-          break;
-
-        case 'rew_api_measurement_eq':
-          result = await executeApiMeasurementEQ(args as any);
-          break;
-
-        case 'rew_api_import':
-          result = await executeApiImport(args as any);
-          break;
-
-        case 'rew_api_eq':
-          result = await executeApiEQ(args as any);
-          break;
-
-        case 'rew_api_groups':
-          result = await executeApiGroups(args as any);
-          break;
-
-        case 'rew_api_rta':
-          result = await executeApiRTA(args as any);
-          break;
-
-        default:
-          // Per MCP spec: Protocol errors (unknown tool) should throw Error
-          // to be handled as JSON-RPC error, not tool execution error
-          throw new Error(`Unknown tool: ${name}`)
+      if (!name.startsWith('rew_api_')) return await dispatch(name, args, extra.signal);
+      if (closing) throw new Error('The REW server is shutting down.');
+      const stopping = (name === 'rew_api_generator' || name === 'rew_api_calibrate_spl') && args.action === 'stop';
+      const cancelling = name === 'rew_api_measure' && args.action === 'cancel';
+      if (operation) {
+        const measuring = ['rew_api_measure', 'rew_api_measurement_session', 'rew_api_measure_workflow'].includes(operation.name);
+        const playing = ['rew_api_generator', 'rew_api_calibrate_spl', 'rew_api_measure_workflow'].includes(operation.name);
+        if ((cancelling && measuring) || (stopping && playing)) {
+          operation.controller.abort();
+          if (stopping && currentPlayback()) await shutdownPlayback();
+          return { content: [{ type: 'text', text: JSON.stringify({
+            cancellation_requested: true, message: 'Cancellation requested. Check the running tool for confirmation.'
+          }) }] };
+        }
+        throw new Error('A REW command is in progress. Wait for completion or cancel it.');
       }
-      
-      // Format response per MCP specification
-      return {
-        content: [{
-          type: 'text',
-          text: JSON.stringify(result.status === 'success' ? result.data : result)
-        }],
-        isError: result.status === 'error'
-      };
-      
+      const playback = currentPlayback();
+      if (playback && !stopping &&
+          !(name === 'rew_api_calibrate_spl' && args.action === 'check' && playback.calibration) &&
+          !(name === 'rew_api_generator' && args.action === 'status')) {
+        throw new Error('Stop current playback before changing REW settings or taking a measurement.');
+      }
+      const controller = new AbortController();
+      const signal = AbortSignal.any([extra.signal, controller.signal]);
+      let finish!: () => void;
+      operation = { name, controller, done: new Promise(resolve => { finish = resolve; }) };
+      try {
+        const { connection, ...input } = args;
+        return await withApiConnection(name === 'rew_api_connect' ? undefined : connection, () => {
+          signal.throwIfAborted();
+          return dispatch(name, input, signal);
+        }, playback?.client);
+      } finally {
+        operation = undefined;
+        finish();
+      }
     } catch (error) {
       return {
         content: [{
@@ -356,4 +278,141 @@ export function registerTools(server: Server): void {
       };
     }
   });
+
+  return async () => {
+    closing = true;
+    operation?.controller.abort();
+    const results = await Promise.allSettled([shutdownRun(), shutdownPlayback(), operation?.done]);
+    await shutdownPlayback();
+    for (const result of results) if (result.status === 'rejected') throw result.reason;
+  };
+}
+
+async function dispatch(name: string, args: Record<string, unknown>, signal: AbortSignal): Promise<CallToolResult> {
+  function invoke<T, R>(handler: (input: T, signal?: AbortSignal) => Promise<ToolResponse<R>>): Promise<ToolResponse<R>> {
+    return handler(args as T, signal);
+  }
+  let result;
+
+  switch (name) {
+    case 'rew_ingest_measurement':
+      result = await invoke(executeIngest);
+      break;
+
+    case 'rew_compare_measurements':
+      result = await invoke(executeCompare);
+      break;
+
+    case 'rew_analyze_room_modes':
+      result = await invoke(executeRoomModes);
+      break;
+
+    case 'rew_analyze_decay':
+      result = await invoke(executeDecay);
+      break;
+
+    case 'rew_analyze_impulse':
+      result = await invoke(executeImpulse);
+      break;
+
+    case 'rew_interpret_with_glm_context':
+      result = await invoke(executeGLMInterpret);
+      break;
+
+    case 'rew_average_measurements':
+      result = await invoke(executeAveraging);
+      break;
+
+    case 'rew_api_connect':
+      result = await invoke(executeApiConnect);
+      break;
+
+    case 'rew_api_list_measurements':
+      result = await invoke(executeApiListMeasurements);
+      break;
+
+    case 'rew_api_get_measurement':
+      result = await invoke(executeApiGetMeasurement);
+      break;
+
+    case 'rew_compare_to_target':
+      result = await invoke(executeTargetCompare);
+      break;
+
+    case 'rew_api_measure':
+      result = await invoke(executeApiMeasure);
+      break;
+
+    case 'rew_api_audio':
+      result = await invoke(executeApiAudio);
+      break;
+
+    case 'rew_api_generator':
+      result = await invoke(executeApiGenerator);
+      break;
+
+    case 'rew_api_spl_meter':
+      result = await invoke(executeApiSPLMeter);
+      break;
+
+    case 'rew_api_measure_workflow':
+      result = await invoke(executeApiMeasureWorkflow);
+      break;
+
+    case 'rew_api_calibrate_spl':
+      result = await invoke(executeApiCalibrateSPL);
+      break;
+
+    case 'rew_api_check_levels':
+      result = await invoke(executeApiCheckLevels);
+      break;
+
+    case 'rew_api_measurement_session':
+      result = await invoke(executeApiMeasurementSession);
+      break;
+
+    case 'rew_analyze_room':
+      result = await invoke(executeAnalyzeRoom);
+      break;
+
+    case 'rew_optimize_room':
+      result = await invoke(executeOptimizeRoom);
+      break;
+
+    case 'rew_api_measurement_commands':
+      result = await invoke(executeApiMeasurementCommands);
+      break;
+
+    case 'rew_api_measurement_eq':
+      result = await invoke(executeApiMeasurementEQ);
+      break;
+
+    case 'rew_api_import':
+      result = await invoke(executeApiImport);
+      break;
+
+    case 'rew_api_eq':
+      result = await invoke(executeApiEQ);
+      break;
+
+    case 'rew_api_groups':
+      result = await invoke(executeApiGroups);
+      break;
+
+    case 'rew_api_rta':
+      result = await invoke(executeApiRTA);
+      break;
+
+    default:
+      throw new Error(`Unknown tool: ${name}`);
+  }
+
+  return {
+    content: [{
+      type: 'text',
+      text: JSON.stringify(result.status === 'success' ? result.data : result)
+    }],
+    isError: result.status === 'error' ||
+      (!!result.data && 'success' in result.data && result.data.success === false)
+  };
 }

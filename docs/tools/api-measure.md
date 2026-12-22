@@ -28,10 +28,11 @@ Execute and configure REW measurements remotely. Supports sweep measurements, SP
     "config": {
       "type": "object",
       "properties": {
+        "output_channel": { "enum": ["left", "right", "both", "sub"] },
         "level_db": {
           "type": "number",
           "minimum": -60,
-          "maximum": 0,
+          "maximum": -12,
           "description": "Measurement level in dBFS"
         },
         "start_freq_hz": {
@@ -66,7 +67,7 @@ Get current measurement configuration and available commands.
 Set measurement parameters without triggering a measurement.
 
 ### sweep
-Trigger a sweep measurement. Requires a REW Pro licence. Without Pro, REW returns HTTP 401 and the tool responds with `pro_license_required: true` and a message telling the user to run the measurement manually in REW's Measure dialog (using the reported level/sweep settings) and then tell the assistant to continue. The assistant should relay that guidance and resume via `rew_api_list_measurements` once the new measurement exists.
+Set a verifiable Java output with `config.output_channel` for a sweep. The tool refuses to raise the measurement level. It checks for exactly one new UUID before returning success. Automated sweeps require a REW Pro licence. Without Pro, REW returns HTTP 401 and the tool responds with `pro_license_required: true` and a message telling the user to run the measurement manually in REW's Measure dialog (using the reported level/sweep settings) and then tell the assistant to continue. The assistant should relay that guidance and resume via `rew_api_list_measurements` once the new measurement exists.
 
 ### spl
 Trigger an SPL measurement. Also requires a REW Pro licence; the same manual-measurement fallback applies.
@@ -88,7 +89,7 @@ Cancel an in-progress measurement.
 {
   "action": "sweep",
   "config": {
-    "level_db": -12,
+    "output_channel": "left",
     "start_freq_hz": 20,
     "end_freq_hz": 20000,
     "notes": "Left speaker measurement"

@@ -102,16 +102,16 @@ describe('Peak and Null Detection', () => {
       expect(stats.treble_avg_db).toBeGreaterThan(70);
     });
 
-    it('should calculate variance within bands', () => {
+    it('should report peak-to-peak range within bands', () => {
       const fr: FrequencyResponseData = {
         frequencies_hz: [20, 50, 100, 150, 200],
-        spl_db: [80, 90, 75, 88, 82], // 15 dB variance in bass
+        spl_db: [80, 90, 75, 88, 82], // 15 dB peak-to-peak in bass
         phase_degrees: Array(5).fill(0)
       };
       
       const stats = calculateQuickStats(fr);
       
-      expect(stats.variance_20_200hz_db).toBeGreaterThan(10);
+      expect(stats.peak_to_peak_20_200hz_db).toBe(15);
     });
 
     it('should handle missing frequency ranges', () => {
@@ -123,8 +123,9 @@ describe('Peak and Null Detection', () => {
       
       const stats = calculateQuickStats(fr);
       
-      // Should not crash with missing bass data
-      expect(stats.bass_avg_db).toBe(0);
+      expect(stats.bass_avg_db).toBeNull();
+      expect(stats.peak_to_peak_20_200hz_db).toBeNull();
+      expect(stats.peak_to_peak_200_2000hz_db).toBe(2);
       expect(stats.midrange_avg_db).toBeGreaterThan(0);
     });
   });

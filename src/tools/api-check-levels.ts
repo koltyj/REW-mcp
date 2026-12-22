@@ -6,6 +6,7 @@
  */
 
 import { z } from 'zod';
+import { requireAck } from './measurement-run.js';
 import { getActiveApiClient } from './api-connect.js';
 import { REWApiError } from '../api/rew-api-error.js';
 import type { ToolResponse } from '../types/index.js';
@@ -124,12 +125,14 @@ export async function executeApiCheckLevels(input: ApiCheckLevelsInput): Promise
 
     try {
       // Start input level monitoring
-      await client.startInputLevelMonitoring();
+      requireAck(await client.startInputLevelMonitoring(), 'input level monitoring');
 
       // Get input levels (unit is reported by REW in the response)
       const levels = await client.getInputLevels();
 
-      if (!levels) {
+      if (levels?.unit !== 'dBFS' || !levels.rms_levels.length ||
+          levels.rms_levels.length !== levels.peak_levels.length ||
+          !levels.rms_levels.every(Number.isFinite) || !levels.peak_levels.every(Number.isFinite)) {
         return {
           status: 'error',
           error_type: 'api_error',
@@ -179,7 +182,7 @@ export async function executeApiCheckLevels(input: ApiCheckLevelsInput): Promise
 
     } finally {
       // Always stop monitoring in cleanup
-      await client.stopInputLevelMonitoring();
+      requireAck(await client.stopInputLevelMonitoring(), 'stopping input level monitoring');
     }
 
   } catch (error) {

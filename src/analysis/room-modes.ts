@@ -6,6 +6,14 @@
 
 import type { TheoreticalMode, RoomDimensions, DetectedPeak, ModeCorrelation } from '../types/index.js';
 
+export function roomDimensionsFromFeet(feet: RoomDimensions): RoomDimensions {
+  return {
+    length: feet.length * 0.3048,
+    width: feet.width * 0.3048,
+    height: feet.height * 0.3048
+  };
+}
+
 // Constants
 const SPEED_OF_SOUND = 343; // m/s at 20°C
 const MODE_CLUSTER_THRESHOLD_HZ = 5; // Modes within 5 Hz are considered clustered
@@ -196,6 +204,27 @@ export function correlatePeaksWithModes(
     
     return peak;
   });
+}
+
+export function matchRoomModes(
+  peaks: DetectedPeak[],
+  dimensionsM: RoomDimensions,
+  maxFrequency: number = 300
+): { modes: TheoreticalMode[]; peaks: DetectedPeak[] } {
+  const modes = calculateTheoreticalModes(dimensionsM, maxFrequency);
+  const matched = correlatePeaksWithModes(peaks, modes);
+  for (const peak of matched) {
+    const correlation = peak.mode_correlation;
+    if (!correlation) continue;
+    const mode = modes.find(m => m.frequency_hz === correlation.theoretical_mode_hz &&
+      m.dimension === correlation.dimension && m.order === correlation.order);
+    if (mode && (mode.matched_peak_hz === undefined ||
+      Math.abs(mode.matched_peak_hz - mode.frequency_hz) > Math.abs(peak.frequency_hz - mode.frequency_hz))) {
+      mode.detected_in_measurement = true;
+      mode.matched_peak_hz = peak.frequency_hz;
+    }
+  }
+  return { modes, peaks: matched };
 }
 
 /**

@@ -40,11 +40,15 @@ Reusable MCP prompts for common workflows such as gain staging, measurement sess
 
 ### `src/resources/`
 
-MCP resources that expose session state, measurement payloads, recommendation state, and history over URI-based access.
+MCP resources that expose session state, measurement payloads and history over URI-based access.
 
 ### `src/session/` and `src/store/`
 
-Session orchestration and in-memory data storage used by multi-step calibration and measurement flows.
+The server saves captures and sessions under `~/.rew-mcp`. Set `REW_MCP_DATA_DIR` to a private directory to keep a separate archive. Restart with the same directory to reuse saved measurement IDs.
+
+Each `captures/<measurement_id>/` directory holds a small `manifest.json` for listing captures and `measurement.json` with the response arrays, metadata and statistics. Text imports also retain the exact input in `original.txt`. The server writes a temporary directory first and publishes it in one rename. A second capture gets its own ID even when the title and REW UUID match.
+
+The server saves session progress in `sessions/<session_id>.json`. Stopping a session removes it from the active list and keeps its [history](resources.md). A restart restores saved data. Live API operations still require a connection to REW.
 
 ## External Dependencies
 

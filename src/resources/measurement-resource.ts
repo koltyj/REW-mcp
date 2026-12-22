@@ -7,24 +7,11 @@
 
 import { measurementStore } from '../store/measurement.js';
 
-/**
- * Measurement resource data format
- */
-export interface MeasurementResourceData {
-  id: string;
-  metadata: {
-    speaker_id: string;
-    condition: string;
-    mic_position_id?: string;
-    notes?: string;
-  };
-  frequency_response: {
-    frequencies_hz: number[];
-    spl_db: number[];
-    phase_degrees: number[];
-  };
-  timestamp: string;
-}
+import type { StoredMeasurement } from '../types/index.js';
+
+export type MeasurementResourceData = Pick<StoredMeasurement,
+  'id' | 'measurement_uuid' | 'api_settings' | 'metadata' | 'frequency_response' |
+  'impulse_response' | 'timestamp' | 'parsed_file_metadata'>;
 
 /**
  * Read full measurement data for resource
@@ -37,24 +24,17 @@ export function readMeasurementResource(measurementId: string): MeasurementResou
   const measurement = measurementStore.get(measurementId);
 
   if (!measurement) {
-    const error = new Error(`Measurement not found: ${measurementId}`);
-    (error as any).code = -32002;
-    throw error;
+    throw Object.assign(new Error(`Measurement not found: ${measurementId}`), { code: -32002 });
   }
 
   return {
     id: measurement.id,
-    metadata: {
-      speaker_id: measurement.metadata.speaker_id,
-      condition: measurement.metadata.condition,
-      mic_position_id: measurement.metadata.mic_position_id,
-      notes: measurement.metadata.notes,
-    },
-    frequency_response: {
-      frequencies_hz: measurement.frequency_response.frequencies_hz,
-      spl_db: measurement.frequency_response.spl_db,
-      phase_degrees: measurement.frequency_response.phase_degrees,
-    },
+    measurement_uuid: measurement.measurement_uuid,
+    api_settings: measurement.api_settings,
+    metadata: measurement.metadata,
+    frequency_response: measurement.frequency_response,
+    impulse_response: measurement.impulse_response,
+    parsed_file_metadata: measurement.parsed_file_metadata,
     timestamp: measurement.timestamp,
   };
 }
@@ -74,7 +54,8 @@ export function listMeasurementResources(): Array<{
   return measurements.map((m) => ({
     uri: `measurement://${m.id}`,
     name: `Measurement ${m.id}`,
-    description: `${m.speaker_id} - ${m.condition} (${m.data_type})`,
+    description: [m.metadata.project_id, m.metadata.layout_id, m.speaker_id, m.condition, m.metadata.mic_position_id, m.data_type, m.timestamp]
+      .filter(Boolean).join(' / '),
     mimeType: 'application/json',
   }));
 }

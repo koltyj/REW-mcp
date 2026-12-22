@@ -14,8 +14,7 @@ import type {
 } from '../types/index.js';
 import type { InterpretedResult, Recommendation, Fixability } from './types.js';
 import {
-  calculateTheoreticalModes,
-  correlatePeaksWithModes,
+  matchRoomModes,
   calculateSchroederFrequency,
   assessModeDistribution
 } from '../analysis/room-modes.js';
@@ -49,13 +48,14 @@ export function interpretRoomModes(
   let correlatedPeaks: DetectedPeak[] | undefined;
 
   if (hasDimensions && dimensions) {
-    theoreticalModes = calculateTheoreticalModes(dimensions, 300);
+    const matched = matchRoomModes(peaks, dimensions);
+    theoreticalModes = matched.modes;
     schroederFreq = calculateSchroederFrequency(dimensions, rt60 ?? 0.3);
     const distribution = assessModeDistribution(theoreticalModes);
     modeSpacingQuality = distribution.mode_spacing_quality;
     problematicClusters = distribution.problematic_clusters;
     modeGaps = distribution.mode_gaps;
-    correlatedPeaks = correlatePeaksWithModes(peaks, theoreticalModes);
+    correlatedPeaks = matched.peaks;
   }
 
   // Build data result
@@ -105,15 +105,14 @@ function generateSummary(data: RoomModesData, peaks: DetectedPeak[]): string {
     schroeder_frequency_hz,
     mode_spacing_quality,
     problematic_clusters,
-    mode_gaps,
-    correlated_peaks
+    mode_gaps
   } = data;
 
   const axialCount = theoretical_modes.filter(m => m.mode_type === 'axial').length;
   const tangentialCount = theoretical_modes.filter(m => m.mode_type === 'tangential').length;
   const obliqueCount = theoretical_modes.filter(m => m.mode_type === 'oblique').length;
 
-  const correlatedCount = correlated_peaks?.filter(p => p.mode_correlation).length ?? 0;
+  const correlatedCount = theoretical_modes.filter(m => m.detected_in_measurement).length;
   const matchPercent = correlatedCount > 0 ? Math.round((correlatedCount / theoretical_modes.length) * 100) : 0;
 
   let summary = `Room has ${axialCount} axial modes, ${tangentialCount} tangential modes`;

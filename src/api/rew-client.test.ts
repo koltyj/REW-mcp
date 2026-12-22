@@ -231,7 +231,7 @@ describe('REWApiClient', () => {
       }
     });
 
-    it('should return empty array on network error (graceful degradation)', async () => {
+    it('rejects a network error when listing ordinary measurements', async () => {
       server.use(
         http.get('http://127.0.0.1:4735/measurements', () => {
           return HttpResponse.error();
@@ -239,9 +239,7 @@ describe('REWApiClient', () => {
       );
 
       const client = new REWApiClient();
-      const measurements = await client.listMeasurements();
-
-      expect(measurements).toHaveLength(0);
+      await expect(client.listMeasurements()).rejects.toMatchObject({ code: 'CONNECTION_REFUSED' });
     });
   });
 
@@ -604,18 +602,15 @@ describe('REWApiClient', () => {
   });
 
   describe('Error handling edge cases', () => {
-    it('should handle timeout', async () => {
-      server.use(
-        http.get('http://127.0.0.1:4735/doc.json', async () => {
-          await new Promise(resolve => setTimeout(resolve, 15000));
-          return HttpResponse.json({});
-        })
-      );
-      const client = new REWApiClient();
-      const status = await client.connect();
+    it('times out on the initial version probe', async () => {
+      server.use(http.get('http://127.0.0.1:4735/version', async () => {
+        await new Promise(resolve => setTimeout(resolve, 100));
+        return HttpResponse.json({});
+      }));
+      const status = await new REWApiClient({ timeout: 15 }).connect();
       expect(status.connected).toBe(false);
-      expect(status.error_message).toBeDefined();
-    }, 12000); // Set test timeout to 12 seconds
+      expect(status.error_message).toMatch(/timeout/i);
+    });
 
     it('should handle malformed JSON response gracefully', async () => {
       server.use(
@@ -627,9 +622,7 @@ describe('REWApiClient', () => {
         })
       );
       const client = new REWApiClient();
-      // Client handles JSON parse errors by returning empty array (graceful degradation)
-      const measurements = await client.listMeasurements();
-      expect(measurements).toEqual([]);
+      await expect(client.listMeasurements()).rejects.toMatchObject({ code: 'INVALID_RESPONSE' });
     });
 
     it('should report a 404 with an HTML body as NOT_FOUND, not as a connection failure', async () => {
@@ -1066,10 +1059,10 @@ describe('REWApiClient', () => {
       expect(result).toBe(true);
     });
 
-    it('should execute generator command', async () => {
+    it('should execute generator command only with confirmed completion', async () => {
       server.use(
         http.post('http://127.0.0.1:4735/generator/command', () => {
-          return new HttpResponse(null, { status: 202 });
+          return new HttpResponse(null, { status: 200 });
         })
       );
       const client = new REWApiClient();
@@ -1104,6 +1097,7 @@ describe('REWApiClient', () => {
     it('should expand the weighting alias into the three weighting fields', async () => {
       let body: Record<string, unknown> | undefined;
       server.use(
+        http.get('http://127.0.0.1:4735/spl-meter/1/configuration', () => HttpResponse.json(body ?? { splWeighting: 'A' })),
         http.post('http://127.0.0.1:4735/spl-meter/1/configuration', async ({ request }) => {
           body = await request.json() as Record<string, unknown>;
           return HttpResponse.json({ message: 'ok' });
@@ -1120,6 +1114,7 @@ describe('REWApiClient', () => {
     it('should expand the mode alias into the show flags', async () => {
       let body: Record<string, unknown> | undefined;
       server.use(
+        http.get('http://127.0.0.1:4735/spl-meter/1/configuration', () => HttpResponse.json(body ?? { splWeighting: 'A' })),
         http.post('http://127.0.0.1:4735/spl-meter/1/configuration', async ({ request }) => {
           body = await request.json() as Record<string, unknown>;
           return HttpResponse.json({ message: 'ok' });
@@ -1130,10 +1125,10 @@ describe('REWApiClient', () => {
       expect(body).toEqual({ showSPL: false, showLeq: true, showSEL: false });
     });
 
-    it('should execute SPL meter command', async () => {
+    it('should execute SPL meter command only with confirmed completion', async () => {
       server.use(
         http.post('http://127.0.0.1:4735/spl-meter/1/command', () => {
-          return new HttpResponse(null, { status: 202 });
+          return new HttpResponse(null, { status: 200 });
         })
       );
       const client = new REWApiClient();

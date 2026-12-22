@@ -150,7 +150,6 @@ Resources provide read-only access to session and measurement state via URI temp
 
 - **`session://{session_id}`** -- Current session state: sequence step, completed measurements (with UUIDs, channels, timestamps), target SPL, notes.
 - **`measurement://{measurement_id}`** -- Full measurement data including frequency response arrays (frequencies_hz, spl_db).
-- **`recommendations://{session_id}`** -- Active recommendations for a session from analysis and optimization tools.
 - **`history://{session_id}`** -- Measurement history and summaries for a session.
 
 Access resources to maintain context across tool calls without re-running analysis. Session resources update automatically as measurements are taken.

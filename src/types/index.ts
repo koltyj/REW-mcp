@@ -8,12 +8,13 @@
 // Speaker and Measurement Metadata
 // ============================================================================
 
+import type { CaptureContext } from '../store/metadata.js';
+
 export type SpeakerId = 'L' | 'R' | 'C' | 'Sub' | 'Combined' | 'LFE' | 'SL' | 'SR' | 'RL' | 'RR';
 
-export interface MeasurementMetadata {
+export interface MeasurementMetadata extends CaptureContext {
   speaker_id: SpeakerId;
   condition: string;
-  mic_position_id?: string;
   notes?: string;
 }
 
@@ -80,12 +81,15 @@ export interface WaterfallData {
 // ============================================================================
 
 export interface QuickStats {
-  bass_avg_db: number;
-  midrange_avg_db: number;
-  treble_avg_db: number;
-  variance_20_200hz_db: number;
-  variance_200_2000hz_db: number;
-  variance_2000_20000hz_db: number;
+  bass_avg_db: number | null;
+  midrange_avg_db: number | null;
+  treble_avg_db: number | null;
+  peak_to_peak_20_200hz_db?: number | null;
+  peak_to_peak_200_2000hz_db?: number | null;
+  peak_to_peak_2000_20000hz_db?: number | null;
+  variance_20_200hz_db: number | null;
+  variance_200_2000hz_db: number | null;
+  variance_2000_20000hz_db: number | null;
 }
 
 // ============================================================================
@@ -111,6 +115,14 @@ export interface DataQuality {
 
 export interface StoredMeasurement {
   id: string;
+  measurement_uuid?: string;
+  api_settings?: {
+    sample_rate_hz?: number;
+    start_time?: string;
+    notes?: string;
+    include_ir: boolean;
+    smoothing: string;
+  };
   metadata: MeasurementMetadata;
   timestamp: string;
   frequency_response: FrequencyResponseData;
@@ -252,17 +264,24 @@ export interface ClarityMetrics {
 // ============================================================================
 
 export type ComparisonType = 'before_after' | 'placement_comparison' | 'lr_symmetry' | 'with_without_sub';
-export type AssessmentVerdict = 'improved' | 'slightly_improved' | 'unchanged' | 'slightly_regressed' | 'regressed' | 'mixed';
+export type AssessmentVerdict = 'improved' | 'slightly_improved' | 'unchanged' | 'slightly_regressed' | 'regressed' | 'mixed' | 'unavailable';
 
 export interface FrequencyBandAnalysis {
+  reference_measurement_id: string;
+  comparison_measurement_id: string;
   band_name: string;
   frequency_range_hz: [number, number];
-  reference_avg_db: number;
-  reference_variance_db: number;
-  comparison_avg_db: number;
-  comparison_variance_db: number;
-  level_delta_db: number;
-  variance_delta_db: number;
+  matched_range_hz: [number, number] | null;
+  matched_bins: number;
+  reference_avg_db: number | null;
+  reference_peak_to_peak_db: number | null;
+  reference_variance_db: number | null;
+  comparison_avg_db: number | null;
+  comparison_peak_to_peak_db: number | null;
+  comparison_variance_db: number | null;
+  level_delta_db: number | null;
+  peak_to_peak_delta_db: number | null;
+  variance_delta_db: number | null;
   assessment: AssessmentVerdict;
   assessment_reason: string;
 }

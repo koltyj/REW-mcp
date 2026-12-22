@@ -74,7 +74,7 @@ describe('evaluateSuccessCriteria - smoothness zone thresholds', () => {
     const result = evaluateSuccessCriteria(measurement);
 
     expect(result.smoothness.zone).toBe('good');
-    expect(result.smoothness.message).toContain('further gains will be marginal');
+    expect(result.smoothness.message).toContain('Further gains will be marginal');
   });
 
   it('should classify 3.1 dB as acceptable', () => {
@@ -98,8 +98,8 @@ describe('evaluateSuccessCriteria - smoothness zone thresholds', () => {
     const result = evaluateSuccessCriteria(measurement);
 
     expect(result.smoothness.zone).toBe('needs_work');
-    expect(result.smoothness.message).toContain('5.1 dB variance');
-    expect(result.smoothness.message).toContain('target is +-3 dB');
+    expect(result.smoothness.message).toContain('5.1 dB peak-to-peak');
+    expect(result.smoothness.message).toContain('target is 3 dB peak-to-peak');
   });
 });
 
@@ -319,12 +319,12 @@ describe('evaluateSuccessCriteria - should_stop logic', () => {
 // ============================================================================
 
 describe('evaluateSuccessCriteria - message formatting', () => {
-  it('should include "further gains will be marginal" for good zone', () => {
+  it('should include "Further gains will be marginal" for good zone', () => {
     const measurement = createMockMeasurement(2.8);
     const result = evaluateSuccessCriteria(measurement);
 
     expect(result.smoothness.zone).toBe('good');
-    expect(result.smoothness.message).toContain('further gains will be marginal');
+    expect(result.smoothness.message).toContain('Further gains will be marginal');
   });
 
   it('should include variance value and target for needs_work zone', () => {
@@ -333,7 +333,7 @@ describe('evaluateSuccessCriteria - message formatting', () => {
 
     expect(result.smoothness.zone).toBe('needs_work');
     expect(result.smoothness.message).toContain('7.5 dB');
-    expect(result.smoothness.message).toContain('+-3 dB');
+    expect(result.smoothness.message).toContain('3 dB peak-to-peak');
   });
 
   it('should generate plain language progress summary', () => {
@@ -378,7 +378,8 @@ describe('evaluateSuccessCriteria - options handling', () => {
     const measurement = createMockMeasurement(4);
     const result = evaluateSuccessCriteria(measurement);
 
-    expect(result.lr_balance.zone).toBe('good');
+    expect(result.lr_balance.zone).toBe('unavailable');
+    expect(result.lr_balance.max_deviation_db).toBeNull();
     expect(result.lr_balance.message).toContain('not provided');
   });
 

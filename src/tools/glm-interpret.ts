@@ -5,11 +5,14 @@
  */
 
 import { z } from 'zod';
+import { bandStats } from '../analysis/frequency-bands.js';
+import { CaptureContextSchema } from '../store/metadata.js';
 import { measurementStore } from '../store/measurement.js';
 import type { ToolResponse, GLMCorrection, GLMBeyondScope, ConfidenceLevel } from '../types/index.js';
 
 // Input schema
 export const GLMInterpretInputSchema = z.object({
+  project_id: CaptureContextSchema.shape.project_id,
   comparison_id: z.string().optional(),
   measurement_id: z.string().optional(),
   analysis_results: z.any().optional(),
@@ -64,7 +67,7 @@ export async function executeGLMInterpret(input: GLMInterpretInput): Promise<Too
     // Full comparison interpretation would require storing comparison results
     
     if (validated.measurement_id) {
-      const measurement = measurementStore.get(validated.measurement_id);
+      const measurement = measurementStore.get(validated.measurement_id, validated.project_id);
       if (!measurement) {
         return {
           status: 'error',
@@ -73,8 +76,11 @@ export async function executeGLMInterpret(input: GLMInterpretInput): Promise<Too
         };
       }
       
-      // Analyze from GLM perspective
-      const result = interpretSingleMeasurement(measurement, validated.glm_version);
+      const bassRange = bandStats(measurement.frequency_response, 20, 200).peakToPeak;
+      if (bassRange === null) {
+        return { status: 'error', error_type: 'insufficient_data', message: 'GLM analysis needs at least two measured frequencies between 20 and 200 Hz.' };
+      }
+      const result = interpretSingleMeasurement(bassRange, measurement.data_quality.confidence, validated.glm_version);
       
       return {
         status: 'success',
@@ -111,10 +117,8 @@ export async function executeGLMInterpret(input: GLMInterpretInput): Promise<Too
  * Interpret a single measurement from GLM perspective
  */
 function interpretSingleMeasurement(
-  measurement: {
-    quick_stats: { variance_20_200hz_db: number };
-    data_quality: { confidence: ConfidenceLevel };
-  },
+  bassRange: number,
+  confidence: ConfidenceLevel,
   glmVersion: 'glm3' | 'glm4' | 'unknown'
 ): GLMInterpretResult {
   // This is a simplified implementation
@@ -128,18 +132,16 @@ function interpretSingleMeasurement(
     is_expected: boolean;
   }> = [];
   
-  // Check variance in bass region
-  const bassVariance = measurement.quick_stats.variance_20_200hz_db;
   
-  if (bassVariance < 6) {
+  if (bassRange < 6) {
     behaviorNotes.push({
-      observation: 'Low bass variance detected',
+      observation: 'Low peak-to-peak bass range detected',
       explanation: 'GLM appears to have successfully smoothed bass response',
       is_expected: true
     });
   } else {
     behaviorNotes.push({
-      observation: 'Elevated bass variance detected',
+      observation: 'Elevated peak-to-peak bass range detected',
       explanation: 'Remaining bass issues may be beyond GLM scope (deep nulls or modes)',
       is_expected: true
     });
@@ -153,20 +155,20 @@ function interpretSingleMeasurement(
   });
   
   const remainingIssues: string[] = [];
-  if (bassVariance > 8) {
-    remainingIssues.push('Significant bass variance remains - likely room modes or nulls');
+  if (bassRange > 8) {
+    remainingIssues.push('Significant peak-to-peak bass range remains - likely room modes or nulls');
   }
   
   let systemReadiness: 'ready' | 'ready_with_caveats' | 'needs_attention' | 'not_ready';
-  if (bassVariance < 6) systemReadiness = 'ready';
-  else if (bassVariance < 10) systemReadiness = 'ready_with_caveats';
-  else if (bassVariance < 15) systemReadiness = 'needs_attention';
+  if (bassRange < 6) systemReadiness = 'ready';
+  else if (bassRange < 10) systemReadiness = 'ready_with_caveats';
+  else if (bassRange < 15) systemReadiness = 'needs_attention';
   else systemReadiness = 'not_ready';
   
   const result: GLMInterpretResult = {
     interpretation_type: 'single_measurement',
     glm_version: glmVersion,
-    analysis_confidence: measurement.data_quality.confidence,
+    analysis_confidence: confidence,
     corrections_successfully_applied: corrections,
     issues_beyond_glm_scope: beyondScope,
     residual_issues_assessment: [],

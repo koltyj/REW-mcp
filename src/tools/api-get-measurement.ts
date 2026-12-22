@@ -8,14 +8,15 @@
 
 import { z } from 'zod';
 import { getActiveApiClient } from './api-connect.js';
+import { MeasurementMetadataSchema } from '../store/metadata.js';
 import { measurementStore } from '../store/measurement.js';
 import { calculateQuickStats } from '../analysis/peaks-nulls.js';
 import { REWApiError } from '../api/rew-api-error.js';
-import type { StoredMeasurement, ToolResponse } from '../types/index.js';
+import type { QuickStats, StoredMeasurement, ToolResponse } from '../types/index.js';
 
 // Input schema
 export const ApiGetMeasurementInputSchema = z.object({
-  measurement_uuid: z.string()
+  measurement_uuid: z.string().regex(/^[A-Za-z0-9_-]+$/)
     .describe('UUID of the measurement in REW'),
   include_ir: z.boolean().default(false)
     .describe('Include impulse response data'),
@@ -23,10 +24,9 @@ export const ApiGetMeasurementInputSchema = z.object({
     .describe('Frequency response smoothing'),
   store_measurement: z.boolean().default(true)
     .describe('Store the fetched measurement for further analysis'),
-  metadata: z.object({
-    speaker_id: z.enum(['L', 'R', 'C', 'Sub', 'Combined', 'LFE', 'SL', 'SR', 'RL', 'RR']).default('Combined'),
-    condition: z.string().regex(/^[a-zA-Z0-9_]+$/).default('api_fetch'),
-    notes: z.string().max(1000).optional()
+  metadata: MeasurementMetadataSchema.extend({
+    speaker_id: MeasurementMetadataSchema.shape.speaker_id.default('Combined'),
+    condition: MeasurementMetadataSchema.shape.condition.default('api_fetch'),
   }).optional()
 });
 
@@ -44,14 +44,7 @@ export interface ApiGetMeasurementResult {
     has_impulse_data: boolean;
     overall_level_db: number;
   };
-  quick_stats?: {
-    bass_avg_db: number;
-    midrange_avg_db: number;
-    treble_avg_db: number;
-    variance_20_200hz_db: number;
-    variance_200_2000hz_db: number;
-    variance_2000_20000hz_db: number;
-  };
+  quick_stats?: QuickStats;
   stored: boolean;
 }
 
@@ -74,22 +67,25 @@ export async function executeApiGetMeasurement(input: ApiGetMeasurementInput): P
       };
     }
 
-    // Get measurement info
-    const measurementData = await client.getMeasurement(validated.measurement_uuid);
-
-    // Get frequency response
-    const smoothingMap: Record<string, string | undefined> = {
-      'none': undefined,
-      '1/48': '1/48',
-      '1/24': '1/24',
-      '1/12': '1/12',
-      '1/6': '1/6',
-      '1/3': '1/3',
-      '1/1': '1/1'
+    const uuid = validated.measurement_uuid;
+    const verifySource = async (): Promise<void> => {
+      const list = await client.listMeasurements({ requireVerifiedIds: true });
+      const matches = list.filter(m => m.uuid === uuid);
+      if (matches.length !== 1) {
+        throw new REWApiError(
+          matches.length ? 'Ambiguous REW measurement UUID' : 'REW measurement not found',
+          matches.length ? 'INVALID_RESPONSE' : 'NOT_FOUND',
+          200
+        );
+      }
     };
-
-    const frequencyResponse = await client.getFrequencyResponse(validated.measurement_uuid, {
-      smoothing: smoothingMap[validated.smoothing]
+    await verifySource();
+    const measurementData = await client.getMeasurement(uuid);
+    if (measurementData.uuid !== uuid) {
+      throw new REWApiError('REW returned a different measurement UUID', 'INVALID_RESPONSE', 200);
+    }
+    const frequencyResponse = await client.getFrequencyResponse(uuid, {
+      smoothing: validated.smoothing === 'none' ? undefined : validated.smoothing,
     });
 
     if (frequencyResponse.frequencies_hz.length === 0) {
@@ -106,6 +102,8 @@ export async function executeApiGetMeasurement(input: ApiGetMeasurementInput): P
     if (validated.include_ir) {
       impulseResponse = await client.getImpulseResponse(validated.measurement_uuid);
     }
+
+    await verifySource();
 
     // Calculate quick stats
     const quick_stats = calculateQuickStats(frequencyResponse);
@@ -132,10 +130,15 @@ export async function executeApiGetMeasurement(input: ApiGetMeasurementInput): P
 
       const storedMeasurement: StoredMeasurement = {
         id: measurement_id,
+        measurement_uuid: measurementData.uuid,
+        api_settings: {
+          ...measurementData.metadata,
+          include_ir: validated.include_ir,
+          smoothing: validated.smoothing,
+        },
         metadata: {
-          speaker_id: metadata.speaker_id,
-          condition: metadata.condition,
-          notes: metadata.notes || `Fetched from REW API: ${measurementData.name}`
+          ...metadata,
+          notes: metadata.notes ?? `Fetched from REW API: ${measurementData.name}`
         },
         timestamp: new Date().toISOString(),
         frequency_response: frequencyResponse,

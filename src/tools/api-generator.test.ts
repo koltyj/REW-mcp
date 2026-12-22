@@ -6,6 +6,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { shutdownPlayback } from './playback.js';
 import { executeApiGenerator } from './api-generator.js';
 import { REWApiError } from '../api/rew-api-error.js';
 import { z } from 'zod';
@@ -56,6 +57,7 @@ describe('executeApiGenerator', () => {
 
     it('should return complete generator status when playing', async () => {
       mockClient.getGeneratorStatus.mockResolvedValue({
+        playing: true,
         signal: 'Pink noise',
         level: -18,
         level_unit: 'dBFS',
@@ -77,6 +79,7 @@ describe('executeApiGenerator', () => {
 
     it('should return complete generator status when stopped', async () => {
       mockClient.getGeneratorStatus.mockResolvedValue({
+        playing: false,
         signal: 'Sine',
         level: -12,
         level_unit: 'dBFS',
@@ -102,7 +105,7 @@ describe('executeApiGenerator', () => {
       const result = await executeApiGenerator({ action: 'status' });
 
       expect(result.status).toBe('success');
-      expect(result.data?.generator_status?.playing).toBe(false);
+      expect(result.data?.generator_status?.playing).toBeUndefined();
       expect(result.data?.generator_status?.signal).toBe('unknown');
     });
 
@@ -182,12 +185,13 @@ describe('executeApiGenerator', () => {
       expect(result.status).toBe('success');
       expect(result.data?.action).toBe('start');
       expect(result.data?.success).toBe(true);
-      expect(result.data?.message).toBe('Generator started');
+      expect(result.data?.message).toContain('Generator started');
+      await shutdownPlayback();
       expect(mockClient.executeGeneratorCommand).toHaveBeenCalledWith('Play');
     });
 
     it('should return failure message when executeGeneratorCommand returns false', async () => {
-      mockClient.executeGeneratorCommand.mockResolvedValue(false);
+      mockClient.executeGeneratorCommand.mockImplementation(async command => command !== 'Play');
 
       const result = await executeApiGenerator({ action: 'start' });
 
@@ -221,7 +225,7 @@ describe('executeApiGenerator', () => {
 
       expect(result.status).toBe('success');
       expect(result.data?.success).toBe(false);
-      expect(result.data?.message).toBe('Failed to stop generator');
+      expect(result.data?.message).toContain('Mute the output');
     });
   });
 
@@ -423,7 +427,7 @@ describe('executeApiGenerator', () => {
     });
 
     it('should return typed error for REWApiError with CONNECTION_REFUSED', async () => {
-      mockClient.executeGeneratorCommand.mockRejectedValue(
+      mockClient.executeGeneratorCommand.mockResolvedValue(true).mockRejectedValueOnce(
         new REWApiError('Connection refused', 'CONNECTION_REFUSED', 0)
       );
 

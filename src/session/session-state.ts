@@ -1,128 +1,122 @@
-/**
- * Session State Management
- *
- * Provides concurrent session isolation and persistence across tool calls
- * for measurement workflow orchestration.
- */
+import { randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { clearTestData, dataRoot, writeJson } from '../store/local-files.js';
+import type { CaptureContext } from '../store/metadata.js';
+import { measurementStore } from '../store/measurement.js';
+import type { SequenceStep } from './sequence-state-machine.js';
 
-import { randomUUID } from 'crypto';
-
-/**
- * Individual measurement within a session
- */
 export interface SessionMeasurement {
-  uuid?: string;              // REW measurement UUID, assigned after measurement
-  name: string;               // Auto-generated name (e.g., "Left Speaker")
+  measurement_id?: string;
+  uuid?: string;
+  name: string;
   channel: 'left' | 'right' | 'sub';
-  timestamp: number;          // Unix timestamp (ms)
+  timestamp: number;
 }
 
-/**
- * Session state for measurement workflow
- */
 export interface SessionState {
-  session_id: string;                   // UUID
-  created_at: number;                   // Unix timestamp (ms)
-  sequence_step: 'idle' | 'measuring_left' | 'measuring_right' | 'measuring_sub' | 'complete';
+  session_id: string;
+  created_at: number;
+  sequence_step: SequenceStep;
   measurements: SessionMeasurement[];
-  target_spl?: number;                  // Optional, from calibration (dB SPL)
-  notes?: string;                       // User description
+  target_spl?: number;
+  notes?: string;
+  metadata?: CaptureContext;
+  ended_at?: number;
 }
 
-/**
- * Module-level Map storage for active sessions
- */
-const activeSessions = new Map<string, SessionState>();
+const sessions = join(dataRoot, 'sessions');
 
-/**
- * Create a new measurement session
- *
- * @param notes - Optional user description of the session
- * @returns Newly created session state
- */
-export function createSession(notes?: string): SessionState {
-  const session: SessionState = {
-    session_id: randomUUID(),
-    created_at: Date.now(),
-    sequence_step: 'idle',
-    measurements: [],
-    notes
-  };
-
-  activeSessions.set(session.session_id, session);
-  return session;
-}
-
-/**
- * Retrieve an active session by ID
- *
- * @param sessionId - Session UUID
- * @returns Session state
- * @throws Error if session not found
- */
-export function getSession(sessionId: string): SessionState {
-  const session = activeSessions.get(sessionId);
-  if (!session) {
-    throw new Error(
-      `Session not found: ${sessionId}. Use get_status tool to list active sessions.`
-    );
+function save(session: SessionState): SessionState {
+  mkdirSync(sessions, { recursive: true, mode: 0o700 });
+  const staging = join(sessions, `.${randomUUID()}.tmp`);
+  try {
+    writeJson(staging, session);
+    renameSync(staging, join(sessions, `${session.session_id}.json`));
+  } catch (error) {
+    rmSync(staging, { force: true });
+    throw error;
   }
   return session;
 }
 
-/**
- * Update an existing session with partial updates
- *
- * @param sessionId - Session UUID
- * @param updates - Partial session state to merge
- * @returns Updated session state
- * @throws Error if session not found
- */
+function read(sessionId: string): SessionState | undefined {
+  if (!/^[0-9a-f-]{36}$/.test(sessionId)) return undefined;
+  const path = join(sessions, `${sessionId}.json`);
+  if (!existsSync(path)) return undefined;
+  const session = JSON.parse(readFileSync(path, 'utf8')) as SessionState;
+  if (session.session_id !== sessionId) throw new Error(`Session ID mismatch for ${sessionId}`);
+  return session;
+}
+
+export function createSession(notes?: string, metadata?: CaptureContext): SessionState {
+  return save({
+    session_id: randomUUID(),
+    created_at: Date.now(),
+    sequence_step: 'idle',
+    measurements: [],
+    notes,
+    metadata,
+  });
+}
+
+export function getSession(sessionId: string, includeEnded = false): SessionState {
+  const session = read(sessionId);
+  if (!session || (!includeEnded && session.ended_at !== undefined)) {
+    throw Object.assign(new Error(
+      `Session not found: ${sessionId}. Use get_status tool to list active sessions.`
+    ), { code: -32002 });
+  }
+  return session;
+}
+
 export function updateSession(
   sessionId: string,
   updates: Partial<SessionState>
 ): SessionState {
   const existing = getSession(sessionId);
-
-  // Clone to avoid mutation
-  const updated: SessionState = {
+  const measurements = updates.measurements ?? existing.measurements;
+  const projectId = existing.metadata?.project_id;
+  if (updates.metadata?.project_id && updates.metadata.project_id !== projectId) {
+    throw new Error('Cannot change the project of an existing session');
+  }
+  for (const [index, old] of existing.measurements.entries()) {
+    if (old.measurement_id && measurements[index]?.measurement_id !== old.measurement_id) {
+      throw new Error('Cannot replace a previous session capture');
+    }
+  }
+  for (const m of measurements) {
+    if (!m.measurement_id) continue;
+    const capture = measurementStore.get(m.measurement_id);
+    if (!capture || capture.metadata.project_id !== projectId || (m.uuid && capture.measurement_uuid !== m.uuid)) {
+      throw new Error('Session capture does not match the project or REW UUID');
+    }
+  }
+  const metadata = updates.metadata ?? existing.metadata;
+  return save({
     ...existing,
     ...updates,
-    // Preserve session_id and created_at
     session_id: existing.session_id,
     created_at: existing.created_at,
-    // Deep clone measurements array if provided
-    measurements: updates.measurements
-      ? [...updates.measurements]
-      : existing.measurements
-  };
-
-  activeSessions.set(sessionId, updated);
-  return updated;
+    metadata: projectId ? { ...metadata, project_id: projectId } : metadata,
+    measurements,
+  });
 }
 
-/**
- * List all active sessions
- *
- * @returns Array of session states, sorted by created_at descending (most recent first)
- */
 export function listActiveSessions(): SessionState[] {
-  const sessions = Array.from(activeSessions.values());
-  return sessions.sort((a, b) => b.created_at - a.created_at);
+  if (!existsSync(sessions)) return [];
+  return readdirSync(sessions)
+    .filter(name => name.endsWith('.json'))
+    .map(name => read(name.slice(0, -5)))
+    .filter((session): session is SessionState => !!session && session.ended_at === undefined)
+    .sort((a, b) => b.created_at - a.created_at);
 }
 
-/**
- * End a session and remove from active sessions
- *
- * @param sessionId - Session UUID
- */
 export function endSession(sessionId: string): void {
-  activeSessions.delete(sessionId);
+  const session = read(sessionId);
+  if (session && session.ended_at === undefined) save({ ...session, ended_at: Date.now() });
 }
 
-/**
- * Clear all active sessions (for testing)
- */
 export function clearAllSessions(): void {
-  activeSessions.clear();
+  clearTestData('sessions');
 }

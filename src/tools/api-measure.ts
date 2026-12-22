@@ -10,7 +10,7 @@ import { getActiveApiClient } from './api-connect.js';
 import { REWApiError } from '../api/rew-api-error.js';
 import type { ToolResponse } from '../types/index.js';
 import { type MeasSweepConfiguration } from '../api/schemas.js';
-import { manualMeasureGuidance } from './measure-fallback.js';
+import { cancelRun, captureMeasurement, outputChannel, playbackLevel, runExclusive, runInProgress } from './measurement-run.js';
 
 // Input schema for measure commands
 export const ApiMeasureInputSchema = z.object({
@@ -19,7 +19,8 @@ export const ApiMeasureInputSchema = z.object({
   
   // Configuration options (for action: configure or sweep)
   config: z.object({
-    level_db: z.number().min(-60).max(0).optional()
+    output_channel: outputChannel.optional().describe('Verify the selected REW output for this capture. If omitted, the current output must be recognisable.'),
+    level_db: playbackLevel.optional()
       .describe('Measurement level in dBFS'),
     start_freq_hz: z.number().min(1).max(20000).optional()
       .describe('Sweep start frequency in Hz'),
@@ -47,6 +48,8 @@ export interface ApiMeasureResult {
   action: string;
   success: boolean;
   message: string;
+  uuid?: string;
+  baseline_measurement_ids?: string[];
   current_config?: {
     level_db?: number;
     level_unit?: string;
@@ -64,7 +67,7 @@ export interface ApiMeasureResult {
 /**
  * Execute API measure tool
  */
-export async function executeApiMeasure(input: ApiMeasureInput): Promise<ToolResponse<ApiMeasureResult>> {
+export async function executeApiMeasure(input: ApiMeasureInput, signal?: AbortSignal): Promise<ToolResponse<ApiMeasureResult>> {
   try {
     const validated = ApiMeasureInputSchema.parse(input);
     const client = getActiveApiClient();
@@ -78,6 +81,9 @@ export async function executeApiMeasure(input: ApiMeasureInput): Promise<ToolRes
       };
     }
 
+    if (runInProgress() && !['status', 'cancel'].includes(validated.action)) {
+      return { status: 'error', error_type: 'busy', message: 'Wait for the current REW operation to finish.' };
+    }
     switch (validated.action) {
       case 'status': {
         // Get current measurement status and configuration
@@ -141,6 +147,9 @@ export async function executeApiMeasure(input: ApiMeasureInput): Promise<ToolRes
           results.push(`Notes: ${notesSet ? 'set' : 'failed'}`);
         }
 
+        if (results.some(item => item.endsWith('failed')) || !results.length) {
+          return { status: 'error', error_type: 'api_error', message: results.join(', ') || 'No measurement settings were supplied.' };
+        }
         return {
           status: 'success',
           data: {
@@ -151,111 +160,33 @@ export async function executeApiMeasure(input: ApiMeasureInput): Promise<ToolRes
         };
       }
 
-      case 'sweep': {
-        const config = validated.config;
-        if (config) {
-          const sweepConfig: MeasSweepConfiguration = {};
-          if (config.start_freq_hz !== undefined) sweepConfig.startFrequency = config.start_freq_hz;
-          if (config.end_freq_hz !== undefined) sweepConfig.endFrequency = config.end_freq_hz;
-          if (config.sweep_length !== undefined) sweepConfig.length = config.sweep_length;
-          const configured =
-            (config.level_db === undefined || await client.setMeasureLevel(config.level_db, 'dBFS')) &&
-            (Object.keys(sweepConfig).length === 0 || await client.setSweepConfig(sweepConfig)) &&
-            (config.notes === undefined || await client.setMeasureNotes(config.notes));
-          if (!configured) {
-            return { status: 'success', data: {
-              action: 'sweep', success: false,
-              message: 'REW did not acknowledge the requested sweep settings. No sweep was started.'
-            } };
-          }
-        }
-
-        // Trigger sweep measurement
-        const result = await client.executeMeasureCommand('Measure');
-
-        if (!result.success) {
-          if (result.proLicenseRequired) {
-            const currentSweep = await client.getSweepConfig().catch(() => undefined);
-            return {
-              status: 'success',
-              data: {
-                action: 'sweep',
-                success: false,
-                message: manualMeasureGuidance({
-                  level_dbfs: validated.config?.level_db,
-                  start_freq_hz: validated.config?.start_freq_hz ?? currentSweep?.startFrequency,
-                  end_freq_hz: validated.config?.end_freq_hz ?? currentSweep?.endFrequency,
-                  sweep_length: validated.config?.sweep_length ?? currentSweep?.length
-                }),
-                pro_license_required: true
-              }
-            };
-          }
-
-          return {
-            status: 'success',
-            data: {
-              action: 'sweep',
-              success: false,
-              message: `Measurement command failed: HTTP ${result.status}`
-            }
-          };
-        }
-
-        return {
-          status: 'success',
-          data: {
-            action: 'sweep',
-            success: true,
-            message: result.status === 202 
-              ? 'Sweep measurement started (running asynchronously)'
-              : 'Sweep measurement completed'
-          }
-        };
-      }
-
+      case 'sweep':
       case 'spl': {
-        // Trigger SPL measurement
-        const result = await client.executeMeasureCommand('SPL');
-
-        if (!result.success && result.proLicenseRequired) {
+        const { action, config } = validated;
+        const result = await runExclusive(signal, abort => captureMeasurement(client, {
+          ...config, command: action === 'sweep' ? 'Measure' : 'SPL', level_dbfs: config?.level_db
+        }, abort));
+        if (!result.success) {
           return {
-            status: 'success',
-            data: {
-              action: 'spl',
-              success: false,
-              message: manualMeasureGuidance(),
-              pro_license_required: true
-            }
+            status: 'error', error_type: 'license_error', message: result.message,
+            data: { action, success: false, message: result.message, pro_license_required: true, baseline_measurement_ids: result.baseline }
           };
         }
-
         return {
           status: 'success',
-          data: {
-            action: 'spl',
-            success: result.success,
-            message: result.success
-              ? 'SPL measurement started'
-              : `SPL measurement failed: HTTP ${result.status}`
-          }
+          data: { action, success: true, uuid: result.uuid, message: `Measurement completed. REW UUID ${result.uuid}.` }
         };
       }
 
       case 'cancel': {
-        // Cancel current measurement
+        if (cancelRun()) {
+          return { status: 'success', data: { action: 'cancel', success: true, message: 'Cancellation requested. Check the active operation for confirmation.' } };
+        }
         const result = await client.executeMeasureCommand('Cancel');
-
-        return {
-          status: 'success',
-          data: {
-            action: 'cancel',
-            success: result.success,
-            message: result.success 
-              ? 'Measurement cancelled'
-              : 'No measurement to cancel or cancel failed'
-          }
-        };
+        if (result.status !== 200 || !result.success) {
+          return { status: 'error', error_type: 'api_error', message: 'REW did not confirm cancellation. Check the measurement in REW.' };
+        }
+        return { status: 'success', data: { action: 'cancel', success: true, message: 'Measurement cancelled' } };
       }
 
       case 'protection': {
@@ -347,7 +278,7 @@ export async function executeApiMeasure(input: ApiMeasureInput): Promise<ToolRes
         return {
           status: 'error',
           error_type: 'validation_error',
-          message: `Unknown action: ${validated.action}`,
+          message: 'Unexpected measurement action.',
           suggestion: 'Use one of: status, sweep, spl, cancel, configure, protection, playback_mode, measurement_mode'
         };
     }

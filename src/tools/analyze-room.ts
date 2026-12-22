@@ -5,8 +5,10 @@
  */
 
 import { z } from 'zod';
+import { RoomDimensionsFeetSchema, getRelatedMeasurement } from './room-input.js';
+import { CaptureContextSchema } from '../store/metadata.js';
 import { measurementStore } from '../store/measurement.js';
-import type { ToolResponse, RoomDimensions } from '../types/index.js';
+import type { ToolResponse, ConfidenceLevel } from '../types/index.js';
 import { tuiEventBus } from '../events/index.js';
 import type { IssueInput, PrioritizedIssue } from '../interpretation/types.js';
 import { prioritizeIssues } from '../interpretation/prioritization.js';
@@ -32,21 +34,20 @@ import {
   generateGLMSummary,
   type GLMComparisonResult
 } from '../interpretation/glm-comparison.js';
+import { roomDimensionsFromFeet } from '../analysis/room-modes.js';
+import { lowestConfidence } from '../analysis/frequency-bands.js';
 import { detectPeaks, detectNulls } from '../analysis/peaks-nulls.js';
 import { analyzeSubIntegration } from '../analysis/sub-integration.js';
 
 // Input schema
 export const AnalyzeRoomInputSchema = z.object({
+  project_id: CaptureContextSchema.shape.project_id,
   measurement_id: z.string().describe('Primary (post-GLM) measurement for analysis'),
   pre_measurement_id: z.string().optional().describe('Pre-GLM measurement for calibration comparison - if omitted, post-only heuristics are used'),
   left_measurement_id: z.string().optional().describe('Left channel measurement for L/R symmetry'),
   right_measurement_id: z.string().optional().describe('Right channel measurement for L/R symmetry'),
   sub_measurement_id: z.string().optional().describe('Subwoofer measurement for integration analysis'),
-  room_dimensions: z.object({
-    length: z.number().positive(),
-    width: z.number().positive(),
-    height: z.number().positive()
-  }).optional().describe('Room dimensions (in feet) for theoretical mode correlation')
+  room_dimensions: RoomDimensionsFeetSchema.optional().describe('Room dimensions (in feet) for theoretical mode correlation')
 });
 
 export type AnalyzeRoomInput = z.infer<typeof AnalyzeRoomInputSchema>;
@@ -90,7 +91,7 @@ export interface AnalyzeRoomResult {
     glm_comparison?: {
       summary: string;
       data: GLMComparisonResult;
-      confidence: 'high' | 'medium' | 'low';
+      confidence: ConfidenceLevel;
     };
   };
 }
@@ -103,7 +104,7 @@ export async function executeAnalyzeRoom(input: AnalyzeRoomInput): Promise<ToolR
     const validated = AnalyzeRoomInputSchema.parse(input);
 
     // Get primary measurement
-    const primaryMeasurement = measurementStore.get(validated.measurement_id);
+    const primaryMeasurement = measurementStore.get(validated.measurement_id, validated.project_id);
     if (!primaryMeasurement) {
       return {
         status: 'error',
@@ -112,6 +113,9 @@ export async function executeAnalyzeRoom(input: AnalyzeRoomInput): Promise<ToolR
       };
     }
 
+    if (primaryMeasurement.frequency_response.frequencies_hz.length < 3) {
+      return { status: 'error', error_type: 'insufficient_data', message: 'Room analysis needs at least three frequency response samples.' };
+    }
     const analysisSections: AnalyzeRoomResult['analysis_sections'] = {};
     const allIssues: IssueInput[] = [];
 
@@ -124,7 +128,7 @@ export async function executeAnalyzeRoom(input: AnalyzeRoomInput): Promise<ToolR
       summary: peaksNullsInterpretation.summary,
       data: peaksNullsInterpretation.data,
       severity: peaksNullsInterpretation.severity,
-      confidence: peaksNullsInterpretation.confidence
+      confidence: lowestConfidence(peaksNullsInterpretation.confidence, primaryMeasurement.data_quality.confidence)
     };
 
     // Collect issues from peaks/nulls recommendations
@@ -141,14 +145,14 @@ export async function executeAnalyzeRoom(input: AnalyzeRoomInput): Promise<ToolR
     if (validated.room_dimensions) {
       const roomModesInterpretation = interpretRoomModes(
         peaks,
-        validated.room_dimensions as RoomDimensions
+        roomDimensionsFromFeet(validated.room_dimensions)
       );
 
       analysisSections.room_modes = {
         summary: roomModesInterpretation.summary,
         data: roomModesInterpretation.data,
         severity: roomModesInterpretation.severity,
-        confidence: roomModesInterpretation.confidence
+        confidence: lowestConfidence(roomModesInterpretation.confidence, primaryMeasurement.data_quality.confidence)
       };
 
       // Collect issues from room modes recommendations
@@ -164,7 +168,7 @@ export async function executeAnalyzeRoom(input: AnalyzeRoomInput): Promise<ToolR
 
     // 3. Sub Integration Analysis (if sub measurement provided)
     if (validated.sub_measurement_id) {
-      const subMeasurement = measurementStore.get(validated.sub_measurement_id);
+      const subMeasurement = getRelatedMeasurement(primaryMeasurement, validated.sub_measurement_id);
       if (!subMeasurement) {
         return {
           status: 'error',
@@ -201,8 +205,8 @@ export async function executeAnalyzeRoom(input: AnalyzeRoomInput): Promise<ToolR
 
     // 4. L/R Symmetry Analysis (if both L and R measurements provided)
     if (validated.left_measurement_id && validated.right_measurement_id) {
-      const leftMeasurement = measurementStore.get(validated.left_measurement_id);
-      const rightMeasurement = measurementStore.get(validated.right_measurement_id);
+      const leftMeasurement = getRelatedMeasurement(primaryMeasurement, validated.left_measurement_id);
+      const rightMeasurement = getRelatedMeasurement(primaryMeasurement, validated.right_measurement_id);
 
       if (!leftMeasurement) {
         return {
@@ -229,7 +233,7 @@ export async function executeAnalyzeRoom(input: AnalyzeRoomInput): Promise<ToolR
         summary: lrSymmetryInterpretation.summary,
         data: lrSymmetryInterpretation.data,
         severity: lrSymmetryInterpretation.severity,
-        confidence: lrSymmetryInterpretation.confidence
+        confidence: lowestConfidence(lrSymmetryInterpretation.confidence, leftMeasurement.data_quality.confidence, rightMeasurement.data_quality.confidence)
       };
 
       // Collect issues from L/R symmetry recommendations
@@ -246,7 +250,7 @@ export async function executeAnalyzeRoom(input: AnalyzeRoomInput): Promise<ToolR
     // 5. GLM Comparison Analysis (always run - full or heuristic mode)
     if (validated.pre_measurement_id) {
       // Full comparison mode
-      const preMeasurement = measurementStore.get(validated.pre_measurement_id);
+      const preMeasurement = getRelatedMeasurement(primaryMeasurement, validated.pre_measurement_id);
       if (!preMeasurement) {
         return {
           status: 'error',
@@ -260,7 +264,7 @@ export async function executeAnalyzeRoom(input: AnalyzeRoomInput): Promise<ToolR
       analysisSections.glm_comparison = {
         summary: generateGLMSummary(glmComparison),
         data: glmComparison,
-        confidence: 'high'
+        confidence: glmComparison.confidence
       };
 
       // Collect issues from GLM persistent problems for prioritization
@@ -280,7 +284,7 @@ export async function executeAnalyzeRoom(input: AnalyzeRoomInput): Promise<ToolR
       analysisSections.glm_comparison = {
         summary: generateGLMSummary(glmHeuristic),
         data: glmHeuristic,
-        confidence: 'medium'
+        confidence: glmHeuristic.confidence
       };
 
       // Collect issues from heuristic persistent problems
@@ -369,7 +373,7 @@ function generateOverallSummary(
   if (recommendationCount > 0) {
     summary += `Top ${recommendationCount} prioritized recommendations provided based on fixability-first scoring (60% fixability + 40% severity). `;
   } else {
-    summary += `No significant issues detected - room response is relatively optimal. `;
+    summary += 'No significant issues detected in the available data. ';
   }
 
   // Add key insights from each section
@@ -395,6 +399,7 @@ function generateOverallSummary(
 
   if (sections.lr_symmetry) {
     const rating = sections.lr_symmetry.data.overall_rating;
+    if (rating === 'unavailable') summary += 'L/R symmetry unavailable. ';
     if (rating === 'poor' || rating === 'fair') {
       summary += `L/R symmetry is ${rating} - speaker positioning requires attention. `;
     }
@@ -402,6 +407,7 @@ function generateOverallSummary(
 
   if (sections.glm_comparison) {
     const glmData = sections.glm_comparison.data;
+    if (glmData.confidence === 'uncertain') summary += 'Insufficient data to assess GLM. ';
     if (glmData.mode === 'full_comparison' && glmData.glm_successes.length > 0) {
       summary += `GLM successfully corrected ${glmData.glm_successes.length} issue(s). `;
     }

@@ -25,13 +25,7 @@ export interface TuiEvent<T> {
 // Assessment Verdict (shared union)
 // ---------------------------------------------------------------------------
 
-export type AssessmentVerdict =
-  | 'improved'
-  | 'slightly_improved'
-  | 'unchanged'
-  | 'slightly_regressed'
-  | 'regressed'
-  | 'mixed';
+export type { AssessmentVerdict } from '../types/index.js';
 
 // ---------------------------------------------------------------------------
 // Confidence (shared union)
@@ -49,7 +43,7 @@ export type Severity = 'significant' | 'moderate' | 'minor' | 'negligible';
 // Zone (shared union)
 // ---------------------------------------------------------------------------
 
-export type Zone = 'good' | 'acceptable' | 'needs_work';
+export type { SuccessZone as Zone } from '../optimization/success-criteria.js';
 
 // ---------------------------------------------------------------------------
 // Payload Interfaces
@@ -106,14 +100,7 @@ export interface WorkflowMeasurementIngestedPayload {
     has_impulse_data: boolean;
     overall_level_db: number;
   };
-  quick_stats: {
-    bass_avg_db: number;
-    midrange_avg_db: number;
-    treble_avg_db: number;
-    variance_20_200hz_db: number;
-    variance_200_2000hz_db: number;
-    variance_2000_20000hz_db: number;
-  };
+  quick_stats: import('../types/index.js').QuickStats;
   data_quality: {
     confidence: Confidence;
     warnings: Array<{
@@ -200,33 +187,7 @@ export interface AnalysisDecayCompletePayload {
 }
 
 // 11. Analysis: comparison complete
-export interface AnalysisComparisonCompletePayload {
-  comparison_type: string;
-  overall_assessment: {
-    verdict: AssessmentVerdict;
-    confidence: Confidence;
-    improvement_score: number;
-    summary: {
-      bands_improved: number;
-      bands_regressed: number;
-      bands_unchanged: number;
-    };
-  };
-  frequency_band_analysis: Array<{
-    band_name: string;
-    frequency_range_hz: [number, number];
-    reference_avg_db: number;
-    reference_variance_db: number;
-    comparison_avg_db: number;
-    comparison_variance_db: number;
-    level_delta_db: number;
-    variance_delta_db: number;
-    assessment: string;
-    assessment_reason: string;
-  }>;
-  analysis_confidence: Confidence;
-  analysis_limitations: string[];
-}
+export type AnalysisComparisonCompletePayload = import('../tools/compare.js').CompareResult;
 
 // 12. Calibration: SPL reading
 export interface CalibrationSPLReadingPayload {
@@ -273,30 +234,7 @@ export interface OptimizationValidatedPayload {
 }
 
 // 16. Optimization: progress
-export interface OptimizationProgressPayload {
-  overall_zone: Zone;
-  should_stop: boolean;
-  smoothness: {
-    zone: Zone;
-    variance_db: number;
-    target_db: number;
-    message: string;
-  };
-  lr_balance: {
-    zone: Zone;
-    max_deviation_db: number;
-    target_db: number;
-    message: string;
-  };
-  sub_integration: {
-    zone: Zone;
-    variance_db: number;
-    target_db: number;
-    message: string;
-  };
-  progress_summary: string;
-  limitation_note?: string;
-}
+export type OptimizationProgressPayload = import('../optimization/success-criteria.js').SuccessCriteriaResult;
 
 // ---------------------------------------------------------------------------
 // Event Map — maps event name strings to their payload types

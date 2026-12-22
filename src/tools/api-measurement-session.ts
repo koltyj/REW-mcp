@@ -11,7 +11,9 @@ import { getActiveApiClient } from './api-connect.js';
 import { REWApiError } from '../api/rew-api-error.js';
 import type { ToolResponse } from '../types/index.js';
 import { tuiEventBus } from '../events/index.js';
-import { manualMeasureGuidance } from './measure-fallback.js';
+import { captureMeasurement, runExclusive, runInProgress } from './measurement-run.js';
+import { executeApiGetMeasurement } from './api-get-measurement.js';
+import { CaptureContextSchema } from '../store/metadata.js';
 import {
   createSession,
   getSession,
@@ -40,6 +42,7 @@ export const ApiMeasurementSessionInputSchema = z.object({
   channel: z.enum(['left', 'right', 'sub']).optional()
     .describe('Channel to measure (required for measure action)'),
 
+  metadata: CaptureContextSchema.optional(),
   notes: z.string().optional()
     .describe('User description for session (optional for start_session)')
 });
@@ -56,13 +59,15 @@ export interface ApiMeasurementSessionResult {
   measurements?: SessionMeasurement[];
   session?: SessionState;
   active_sessions?: SessionState[];
+  baseline_measurement_ids?: string[];
 }
 
 /**
  * Execute API measurement session tool
  */
 export async function executeApiMeasurementSession(
-  input: ApiMeasurementSessionInput
+  input: ApiMeasurementSessionInput,
+  signal?: AbortSignal
 ): Promise<ToolResponse<ApiMeasurementSessionResult>> {
   try {
     const validated = ApiMeasurementSessionInputSchema.parse(input);
@@ -80,7 +85,7 @@ export async function executeApiMeasurementSession(
         }
 
         // Create new session
-        const session = createSession(validated.notes);
+        const session = createSession(validated.notes, validated.metadata);
         const guidance = getStepGuidance(session.sequence_step);
 
         tuiEventBus.emit('workflow:session_started', {
@@ -160,120 +165,66 @@ export async function executeApiMeasurementSession(
           };
         }
 
-        // Capture pre-transition step for event emission
-        const previousStep = session.sequence_step;
-
-        // Generate measurement name: {short_session_id}_{channel}
-        const shortSessionId = session.session_id.slice(0, 8);
-        const measurementName = `${shortSessionId}_${validated.channel}`;
-
-        // Configure measurement notes
-        const notesSet = await client.setMeasureNotes(measurementName);
-        if (!notesSet) {
-          return {
-            status: 'error',
-            error_type: 'api_error',
-            message: 'Failed to set measurement notes',
-            suggestion: 'Check REW application state'
-          };
+        const { channel, session_id } = validated;
+        if (validated.metadata?.project_id && validated.metadata.project_id !== session.metadata?.project_id) {
+          return { status: 'error', error_type: 'validation_error', message: 'Set the project ID when starting the session. It cannot change during a session.' };
         }
-
-        // Enable blocking mode for synchronous measurement
-        const blockingSet = await client.setBlockingMode(true);
-        if (!blockingSet) {
-          return {
-            status: 'error',
-            error_type: 'api_error',
-            message: 'Failed to set blocking mode',
-            suggestion: 'Check REW application state'
-          };
-        }
-
-        // Get before count
-        const beforeMeasurements = await client.listMeasurements();
-        const beforeCount = beforeMeasurements.length;
-
-        // Trigger measurement
-        const measureResult = await client.executeMeasureCommand('Measure');
-
-        // Without a Pro licence REW rejects API-triggered measurements (HTTP 401).
-        // Guide the user to measure this position manually and continue.
-        if (measureResult.proLicenseRequired) {
-          return {
-            status: 'error',
-            error_type: 'license_error',
-            message: manualMeasureGuidance(),
-            suggestion: 'Measure this position manually in REW, then tell the assistant to continue. (REW Pro removes this manual step: https://www.roomeqwizard.com/wizardpurchase.html)'
-          };
-        }
-
-        // Handle other errors
-        if (!measureResult.success) {
-          return {
-            status: 'error',
-            error_type: 'api_error',
-            message: measureResult.message || 'Measurement failed',
-            suggestion: 'Check REW signal generator and input levels'
-          };
-        }
-
-        // Get after measurements to find the new one
-        const afterMeasurements = await client.listMeasurements();
-        const afterCount = afterMeasurements.length;
-
-        // Find new measurement (last in list if count increased)
-        let newMeasurement: SessionMeasurement | null = null;
-        if (afterCount > beforeCount) {
-          const latestMeasurement = afterMeasurements[afterCount - 1];
-          newMeasurement = {
-            uuid: latestMeasurement.uuid,
-            name: measurementName,
-            channel: validated.channel,
-            timestamp: Date.now()
-          };
-        }
-
-        // Update session with new measurement
-        const updatedMeasurements = [...session.measurements];
-        if (newMeasurement) {
-          updatedMeasurements.push(newMeasurement);
-        }
-
-        // Update sequence step
-        let newSequenceStep: SequenceStep = targetStep;
-        if (validated.channel === 'sub') {
-          newSequenceStep = 'complete';
-        }
-
-        updateSession(validated.session_id, {
-          sequence_step: newSequenceStep,
-          measurements: updatedMeasurements
-        });
-
-        tuiEventBus.emit('workflow:step_changed', {
-          session_id: validated.session_id,
-          previous_step: previousStep,
-          current_step: newSequenceStep,
-          next_step: getNextStep(newSequenceStep),
-          guidance: getStepGuidance(newSequenceStep),
-          measurement_just_completed: newMeasurement ?? undefined,
-        });
-
-        const nextStep = getNextStep(newSequenceStep);
-        const guidance = getStepGuidance(newSequenceStep);
-
-        return {
-          status: 'success',
-          data: {
-            action: 'measure',
-            session_id: validated.session_id,
-            sequence_step: newSequenceStep,
-            next_step: nextStep,
-            message: `Measurement complete: ${measurementName}`,
-            guidance,
-            measurements: updatedMeasurements
+        return await runExclusive<ToolResponse<ApiMeasurementSessionResult>>(signal, async abort => {
+          const name = `${session_id.slice(0, 8)}_${channel}`;
+          const captured = await captureMeasurement(client, { output_channel: channel, notes: name }, abort);
+          if (!captured.success) {
+            return {
+              status: 'error', error_type: 'license_error', message: captured.message,
+              data: { action: 'measure', session_id, message: captured.message, baseline_measurement_ids: captured.baseline }
+            };
           }
-        };
+          abort.throwIfAborted();
+          if (getActiveApiClient() !== client) throw new Error(`REW changed during capture. Verify ${captured.uuid} before continuing.`);
+          const saved = await executeApiGetMeasurement({
+            measurement_uuid: captured.uuid,
+            include_ir: false,
+            smoothing: 'none',
+            store_measurement: true,
+            metadata: {
+              ...session.metadata,
+              ...validated.metadata,
+              settings: {
+                ...session.metadata?.settings,
+                ...validated.metadata?.settings,
+                output_channel: channel,
+                level_dbfs: captured.level_dbfs
+              },
+              speaker_id: ({ left: 'L', right: 'R', sub: 'Sub' } as const)[channel],
+              condition: 'session'
+            }
+          });
+          if (saved.status !== 'success' || !saved.data?.measurement_id) {
+            return {
+              status: 'error', error_type: 'capture_error',
+              message: `REW created ${captured.uuid}, but the capture was not stored. ${saved.message ?? 'Verify the measurement before repeating the sweep.'}`
+            };
+          }
+          abort.throwIfAborted();
+          const measurement: SessionMeasurement = {
+            uuid: captured.uuid, measurement_id: saved.data.measurement_id, name, channel, timestamp: Date.now()
+          };
+          const measurements = [...session.measurements, measurement];
+          const step = channel === 'sub' ? 'complete' : targetStep;
+          updateSession(session_id, { sequence_step: step, measurements });
+          const guidance = getStepGuidance(step);
+          const next_step = getNextStep(step);
+          tuiEventBus.emit('workflow:step_changed', {
+            session_id, previous_step: session.sequence_step, current_step: step, next_step, guidance,
+            measurement_just_completed: measurement
+          });
+          return {
+            status: 'success',
+            data: {
+              action: 'measure', session_id, sequence_step: step, next_step, guidance, measurements,
+              message: `Measurement complete: ${name}`
+            }
+          };
+        });
       }
 
       case 'get_status': {
@@ -322,6 +273,9 @@ export async function executeApiMeasurementSession(
       }
 
       case 'stop_session': {
+        if (runInProgress()) {
+          return { status: 'error', error_type: 'busy', message: 'Finish or cancel the REW operation before ending this session.' };
+        }
         // Require session_id
         if (!validated.session_id) {
           return {
@@ -374,7 +328,7 @@ export async function executeApiMeasurementSession(
         return {
           status: 'error',
           error_type: 'validation_error',
-          message: `Unknown action: ${validated.action}`,
+          message: 'Unexpected measurement action.',
           suggestion: 'Use one of: start_session, measure, get_status, stop_session'
         };
     }
