@@ -2,40 +2,28 @@
 
 # REW MCP Server
 
-**AI-powered room acoustics analysis for studio monitoring**
+**Measure your room, compare speaker positions and keep a record of what changed.**
 
+[![GitHub release](https://img.shields.io/github/v/release/koltyj/REW-mcp?style=flat-square&label=GitHub)](https://github.com/koltyj/REW-mcp/releases/latest)
 [![npm version](https://img.shields.io/npm/v/rew-mcp.svg?style=flat-square)](https://www.npmjs.com/package/rew-mcp)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](LICENSE)
-[![Node.js](https://img.shields.io/badge/node-%3E%3D20-brightgreen?style=flat-square&logo=node.js)](https://nodejs.org)
-[![TypeScript](https://img.shields.io/badge/TypeScript-5.0+-blue?style=flat-square&logo=typescript)](https://www.typescriptlang.org/)
-[![CI](https://img.shields.io/github/actions/workflow/status/koltyj/rew-mcp/ci.yml?style=flat-square&label=CI)](https://github.com/koltyj/rew-mcp/actions)
-[![Tests](https://img.shields.io/badge/tests-1048_passing-brightgreen?style=flat-square)](https://github.com/koltyj/rew-mcp/actions)
+[![CI](https://img.shields.io/github/actions/workflow/status/koltyj/REW-mcp/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/koltyj/REW-mcp/actions/workflows/ci.yml)
+[![Offline tests](https://img.shields.io/badge/offline_tests-1048_passing-brightgreen?style=flat-square)](https://github.com/koltyj/REW-mcp/releases/tag/v2.0.0)
+[![License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 
-A [Model Context Protocol](https://modelcontextprotocol.io) server that connects Claude to [Room EQ Wizard](https://www.roomeqwizard.com), turning raw measurements into actionable acoustics guidance.
+Connect [Room EQ Wizard](https://www.roomeqwizard.com) to an [MCP](https://modelcontextprotocol.io) client such as Codex, Claude or Cursor. Analyze exports offline or control a running REW instance.
 
-[Getting Started](#-getting-started) · [Tools](#-tools) · [Plugin](#-claude-code-plugin) · [Docs](#-documentation) · [Contributing](#-contributing)
+[Get started](#getting-started) · [Upgrade from 1.0](#upgrading-from-10) · [Tools](#tools) · [Claude Code plugin](#claude-code-plugin) · [Docs](#documentation) · [Contribute](#contributing)
 
 </div>
 
----
+## What changed in 2.0
 
-## What is this?
+- **Verify each speaker.** Before a sweep, the server checks the selected Java output in REW. It checks for one new measurement before moving to the next speaker.
+- **Compare placements.** Compare up to ten captures on the frequencies they share. The report flags gaps and leaves bands unscored when there is too little evidence.
+- **Resume a session.** Save the original export, mic position, speaker and layout with each capture. Identical names stay separate across restarts.
+- **Control playback.** Calibration checks the meter and requests Stop if a reading fails. An unconfirmed stop is reported so you can mute the output or stop playback in REW.
 
-REW MCP Server lets an LLM control Room EQ Wizard, analyze your measurements, and coach you through room treatment and speaker placement — step by step, one recommendation at a time.
-
-**Instead of staring at graphs, you get answers:**
-
-> *"You have a 12 dB null at 83 Hz caused by speaker boundary interference. Your monitors are 0.97 m from the rear wall — move them to 1.4 m or 0.6 m to shift the cancellation frequency out of the critical listening range. GLM cannot fix this; it's a physics problem."*
-
-### Key capabilities
-
-- **Guided calibration** — Mic gain staging, SPL calibration to 85 dB reference, L/R/Sub measurement sessions
-- **Plain language analysis** — Room modes, SBIR, reflections, symmetry issues explained with causes and fixes
-- **GLM transparency** — What Genelec's DSP corrected vs what it physically cannot
-- **Placement optimization** — One change at a time, measure after each, validate the improvement
-- **27 MCP tools** — Full programmatic control of REW's API: measurements, signal generator, SPL meter, RTA, EQ, and more
-
----
+[Release notes](https://github.com/koltyj/REW-mcp/releases/tag/v2.0.0) · [27 tools](#tools) · [4 prompts and 3 resource templates](#prompts--resources)
 
 ## Upgrading from 1.0
 
@@ -45,88 +33,47 @@ The server now keeps captures, original text exports and session metadata on dis
 
 ## Getting Started
 
-### Requirements
+### Install version 2.0.0
 
-- **Node.js 20+**
-- **[Room EQ Wizard](https://www.roomeqwizard.com)** running with API enabled (`-api` flag or Preferences)
-- **Measurement microphone** (calibrated preferred — UMIK-1, UMIK-2, etc.)
+We recommend Node.js 22 or later. The following command installs the tested GitHub release, including the terminal display and Claude Code plugin.
 
-### Install
+```bash
+npm install --global https://github.com/koltyj/REW-mcp/releases/download/v2.0.0/rew-mcp-2.0.0.tgz
+```
 
-<table>
-<tr>
-<td width="50%">
-
-**Claude Desktop**
-
-Add to `claude_desktop_config.json`:
+Set the command for a local stdio server to `rew-mcp`. For a client that uses `mcpServers`, add this entry to its configuration.
 
 ```json
 {
   "mcpServers": {
     "rew-mcp": {
-      "command": "npx",
-      "args": ["-y", "rew-mcp"]
+      "command": "rew-mcp",
+      "args": []
     }
   }
 }
 ```
 
-</td>
-<td width="50%">
+For Codex or Claude Code, run the command for your client.
 
-**Claude Code**
+| Client | Register the local server |
+| --- | --- |
+| Codex | `codex mcp add rew-mcp -- rew-mcp` |
+| Claude Code | `claude mcp add rew-mcp -- rew-mcp` |
 
-```bash
-claude mcp add rew-mcp -- npx -y rew-mcp
-```
+### Compare two layouts
 
-</td>
-</tr>
-<tr>
-<td>
+Start with two REW text exports from the same speaker and mic position. You can do this with REW closed. Give your MCP client both files and ask it to compare them.
 
-**Cursor**
+> Compare the left speaker before and after I moved it 15 cm. Show me which peaks and dips changed from 40 to 200 Hz. Mark any bands we cannot compare.
 
-[![Install in Cursor](https://img.shields.io/badge/Cursor-Install_MCP-black?style=flat-square&logo=cursor)](https://cursor.com/install-mcp?name=rew-mcp&config=eyJjb21tYW5kIjoibnB4IiwiYXJncyI6WyIteSIsInJldy1tY3AiXX0%3D)
+The client can call `rew_ingest_measurement` for each file and pass both returned capture IDs to `rew_compare_measurements`. Use the same frequency spacing for both exports. Repeat a measurement at the original position to see how much readings vary before attributing a change to the move.
 
-Or: Settings > Features > MCP Servers > `npx -y rew-mcp`
+### Connect to live REW
 
-</td>
-<td>
+Enable the API in **REW → Preferences → API** and note the port. Ask your client to list the open measurements with `rew_api_list_measurements` and `{"connection": {}}` for the default local port. This first check plays no sound.
 
-**VS Code**
-
-[![Install in VS Code](https://img.shields.io/badge/VS_Code-Install_MCP-0098FF?style=flat-square&logo=visualstudiocode)](https://insiders.vscode.dev/redirect/mcp/install?name=rew-mcp&config=%7B%22command%22%3A%22npx%22%2C%22args%22%3A%5B%22-y%22%2C%22rew-mcp%22%5D%7D)
-
-</td>
-</tr>
-</table>
-
-**Or via Smithery:**
-
-```bash
-npx -y @smithery/cli install rew-mcp --client claude
-```
-
----
-
-## Example Workflow
-
-```
-You:    "Help me calibrate my studio monitors"
-
-Claude: Connects to REW → checks your mic levels → calibrates to 85 dB SPL
-        → measures Left, Right, Sub → analyzes the room → finds issues:
-
-        1. 14 dB mode at 62 Hz (axial mode, fixable with bass trapping)
-        2. 8 dB SBIR null at 120 Hz (move speakers 15 cm from rear wall)
-        3. 3 dB L/R asymmetry above 2 kHz (side wall reflection)
-
-        → guides you through fixes one at a time
-        → re-measures after each change
-        → validates improvement: "62 Hz peak reduced from 14 dB to 4 dB ✓"
-```
+Automated sweeps require REW Pro and an identifiable Java output. Verify the physical routing and monitor level before playback. If you measure manually, use `rew_api_get_measurement` with the UUID from REW to save a capture.
 
 ---
 
@@ -178,7 +125,7 @@ One server process runs one REW operation at a time. Use one controller per REW 
 ### Prompts & Resources
 
 <details>
-<summary><strong>MCP Prompts</strong> — Pre-built workflow templates</summary>
+<summary><strong>MCP Prompts</strong></summary>
 
 | Prompt | Description |
 |--------|-------------|
@@ -190,7 +137,7 @@ One server process runs one REW operation at a time. Use one controller per REW 
 </details>
 
 <details>
-<summary><strong>MCP Resources</strong> — Dynamic session and measurement data</summary>
+<summary><strong>MCP Resources</strong></summary>
 
 | URI Template | Description |
 |--------------|-------------|
@@ -204,22 +151,17 @@ One server process runs one REW operation at a time. Use one controller per REW 
 
 ## Claude Code Plugin
 
-For [Claude Code](https://docs.anthropic.com/en/docs/claude-code) users, the included plugin adds guided workflows, domain knowledge, and quality automation on top of the MCP server.
+The bundled plugin adds guided measurement and analysis commands to Claude Code. After the global install above, load it with the following command.
 
 ```bash
-# From a cloned repo
-claude --plugin-dir ./plugin
-
-# Or from npm (installs both the MCP server and plugin)
-npm install -g rew-mcp
-claude --plugin-dir $(npm root -g)/rew-mcp/plugin
+claude --plugin-dir "$(npm root -g)/rew-mcp/plugin"
 ```
 
 ### Commands
 
 | Command | Description |
 |---------|-------------|
-| `/rew:calibrate` | Full calibration workflow — levels, SPL, L/R/Sub, analysis, optimization |
+| `/rew:calibrate` | Check levels, measure the mains and sub, then compare adjustments |
 | `/rew:analyze` | Analyze measurements with prioritized recommendations |
 | `/rew:optimize` | Iterative placement optimization cycle |
 | `/rew:status` | Session state and next recommended step |
